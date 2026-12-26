@@ -175,6 +175,14 @@ ColorF ToRgb()
 
 Converts this colour to DeviceRGB for compositing purposes. CMYK → RGB uses the standard formula: R = (1-C)*(1-K) etc. PDF 32000-1:2008 §10.3 — Conversions between colour spaces.
 
+### `ToCmyk`
+
+```csharp
+ColorF ToCmyk()
+```
+
+Converts this colour to DeviceCMYK. A CMYK colour is returned unchanged; Gray and RGB go through `ToRgb` then the standard undercolour-removal inverse of the RGB formula used by `ToRgb` (K = 1 − max(R,G,B); C = (1−R−K)/(1−K), and likewise M, Y). This is the inverse used when a non-CMYK colour is painted into a CMYK transparency group (PDF 32000-1:2008 §10.3, §11.4.7). Since 3.37.0 (#68).
+
 ### `ToArgb32`
 
 ```csharp

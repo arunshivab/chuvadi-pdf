@@ -58,6 +58,15 @@ public sealed class VectorSubtractionTests
         redacted.Should().Contain("50 100 m",
             "a subpath whose ink cannot touch the region is kept verbatim");
         redacted.Should().Contain("400 100 l");
+
+        // D-501 §C do-nothing concern: the crossing subpath (y=700) must be
+        // cut, not kept whole. A precise cut re-emits it as boundary pieces, so
+        // the original "50 700 m" is no longer immediately followed by the
+        // full-width "400 700 l"; a do-nothing leaves that adjacency intact.
+        // The exact cut geometry is validated by StrokeCrossingRegion_IsSplit...;
+        // here we only require the crossing line is no longer drawn whole.
+        redacted.Should().NotContain("50 700 m\n400 700 l",
+            "the region-crossing subpath must be cut, not emitted whole (a do-nothing would keep it)");
     }
 
     [Fact]

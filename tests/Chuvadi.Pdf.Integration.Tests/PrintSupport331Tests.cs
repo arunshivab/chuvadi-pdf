@@ -143,22 +143,26 @@ public sealed class PrintSupport331Tests
     }
 
     [Fact]
-    public void G_AMeshShading_IsAnOpMarkedNotExpressible_AndSvgIgnoresIt()
+    public void G_AMeshShading_IsAnOpMarkedNotExpressible_AndSvgDrawsItAsPolygons()
     {
         TestPdf pdf = new TestPdf();
         int mesh = pdf.AddStream("<</ShadingType 4/ColorSpace/DeviceRGB/BitsPerCoordinate 8/BitsPerComponent 8/BitsPerFlag 8/Decode[0 200 0 200 0 1 0 1 0 1]>>", new byte[] { 0, 0, 0, 255, 0, 0, 0, 200, 0, 0, 255, 0, 0, 0, 200, 0, 0, 255 });
         byte[] withShading = OnePageWith(pdf, "/Sh1 sh", "<</Shading<</Sh1 " + mesh.ToString(CultureInfo.InvariantCulture) + " 0 R>>>>");
         using PdfDocument doc = TestPdf.Open(withShading);
 
+        // The op stays not-expressible as stops, so print/WPF still pass the raw
+        // shading through or skip it; it also carries the raw stream for them.
         ShadingOp op = DisplayListBuilder.Build(doc, 0).OfType<ShadingOp>().Should().ContainSingle().Subject;
         op.IsExpressible.Should().BeFalse();
         op.ShadingType.Should().Be(4);
         op.GetShadingData().Should().HaveCount(18);
+        op.MeshTriangles.Should().NotBeNull().And.HaveCount(1, "the one Gouraud triangle is tessellated");
 
-        using PdfDocument empty = TestPdf.Open(TestPdf.OnePage(string.Empty, "<<>>", Array.Empty<string>()));
-        string a = new SvgRenderer().RenderPage(doc, 0);
-        string b = new SvgRenderer().RenderPage(empty, 0);
-        a.Should().Be(b, "SVG skips shadings it cannot express, as before 3.31");
+        // 3.37.0 (SH-A): SVG now draws the mesh as flat-filled polygons instead of
+        // skipping it. The lone red/green/blue triangle averages to mid-gray.
+        string svg = new SvgRenderer().RenderPage(doc, 0);
+        svg.Should().Contain("<path ");
+        svg.Should().Contain("fill=\"#555555\"");
     }
 
     [Fact]

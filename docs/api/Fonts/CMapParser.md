@@ -54,6 +54,16 @@ Parses the CMap and returns the full result, including the code→Unicode mappin
 
 **Returns:** A `CMapParseResult` with both pieces.
 
+### `ParseWMode`
+
+```csharp
+int? ParseWMode()
+```
+
+Reads the CMap body's `/WMode` entry (0 = horizontal, 1 = vertical) as a token, or returns `null` when the body does not declare it.
+
+**Remarks:** D-502 N-1a: the previous substring test `Contains("/WMode 1")` missed a tab, a newline or a second space between the name and its value, and matched a `/WMode 1` written inside a `%` comment. Comments are stripped first (a `%` runs to the end of its line) and the value is read across any PostScript whitespace, so every legal spelling is caught and a commented-out one is not.
+
 ---
 
 _Source: [`src/Chuvadi.Pdf.Fonts/CMapParser.cs`](../../../src/Chuvadi.Pdf.Fonts/CMapParser.cs)_

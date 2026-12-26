@@ -109,7 +109,14 @@ if ((Invoke-Quiet { gh release view $tag }) -eq 0) {
 if (-not (Test-Path $PackageDir)) {
     throw "Package folder '$PackageDir' not found. Run build\pack.ps1 -Version $Version first."
 }
-$projects = @(Get-ChildItem (Join-Path $root "src") -Recurse -Filter *.csproj | ForEach-Object { $_.BaseName })
+# D-840 (1): a project held out of the release (IsPackable=false, e.g.
+# Chuvadi.Pdf.Fonts.Cjk per A1/D-815) produces no .nupkg, so it must not be
+# expected here — otherwise the asset check stops on a package that was never
+# meant to exist.
+$projects = @(
+    Get-ChildItem (Join-Path $root "src") -Recurse -Filter *.csproj |
+    Where-Object { (Get-Content -Raw $_.FullName) -notmatch '<IsPackable>\s*false\s*</IsPackable>' } |
+    ForEach-Object { $_.BaseName })
 $expected = @($projects | ForEach-Object { "$_.$Version.nupkg" })
 $found = @(Get-ChildItem $PackageDir -Filter "Chuvadi.*.$Version.nupkg" | ForEach-Object { $_.Name })
 
@@ -162,9 +169,14 @@ if ($wrongCommit.Count -gt 0) {
 Write-Host "  Every package names $tag's commit $($tagCommit.Substring(0, 7))." -ForegroundColor Gray
 
 # 5. SHA256SUMS.txt in a fresh folder, so the uploaded file is named exactly that.
+# No-delete rule (D-830/D-840): never Remove-Item; move a stale work folder aside
+# into a timestamped _to_delete under TEMP and print the path.
 $work = Join-Path ([System.IO.Path]::GetTempPath()) "chuvadi-release-$Version"
+$trash = Join-Path ([System.IO.Path]::GetTempPath()) ("chuvadi-_to_delete\release-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
 if (Test-Path $work) {
-    Remove-Item $work -Recurse -Force
+    New-Item -ItemType Directory -Force -Path $trash | Out-Null
+    Move-Item -LiteralPath $work -Destination (Join-Path $trash ("work-" + [System.IO.Path]::GetRandomFileName()))
+    Write-Host "Moved a stale work folder aside into $trash - delete it yourself when ready." -ForegroundColor Gray
 }
 New-Item -ItemType Directory -Path $work | Out-Null
 $sums = Join-Path $work "SHA256SUMS.txt"
@@ -205,6 +217,9 @@ if ((Get-FileHash (Join-Path $check "SHA256SUMS.txt")).Hash -ne (Get-FileHash $s
     throw "SHA256SUMS.txt on the release differs from the one written here."
 }
 
-Remove-Item $work -Recurse -Force
+# No-delete rule (D-830/D-840): move the work folder aside instead of deleting it.
+New-Item -ItemType Directory -Force -Path $trash | Out-Null
+Move-Item -LiteralPath $work -Destination (Join-Path $trash ("work-done-" + [System.IO.Path]::GetRandomFileName()))
+Write-Host "Moved the release work folder aside into $trash - delete it yourself when ready." -ForegroundColor Gray
 Write-Host ""
 Write-Host "Release $tag has $assetCount assets ($($files.Count) packages and SHA256SUMS.txt)." -ForegroundColor Green

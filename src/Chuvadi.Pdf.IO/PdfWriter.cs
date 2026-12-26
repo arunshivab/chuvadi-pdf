@@ -36,6 +36,10 @@ namespace Chuvadi.Pdf.IO;
 /// </remarks>
 public static class PdfWriter
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void WriteLinearized(Stream output, IEnumerable<PdfIndirectObject> objects, PdfDictionary trailer) => WriteLinearized(output, objects, trailer, null, false, null);
+
     // 3.33.0 (D-318): the binary comment on line 2 is written as Latin-1, so
     // its four bytes are above 127 (PDF 32000-1:2008 §7.5.2; ISO 19005-1
     // §6.1.2). Before, ASCII turned them into "????".
@@ -43,6 +47,80 @@ public static class PdfWriter
         Encoding.Latin1.GetBytes("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
 
     // ── Public API ────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Returns only the objects reachable from the trailer by following every
+    /// indirect reference (through dictionaries, arrays and stream
+    /// dictionaries), starting from <c>/Root</c>, <c>/Info</c>, <c>/Encrypt</c>
+    /// and <c>/ID</c>. Objects not reachable — orphans the pipeline left behind,
+    /// such as the deeper members of an over-deep form chain that redaction
+    /// blanked, or a flattened annotation's appearance stream — are dropped, so
+    /// their bytes never reach the file (D-507/D-508 F-1). A single trailer
+    /// walk; callers that must not leak orphaned plaintext (redaction,
+    /// annotation flattening) run it just before writing.
+    /// </summary>
+    /// <param name="objects">The candidate indirect objects.</param>
+    /// <param name="trailer">The trailer whose references define reachability.</param>
+    /// <returns>The reachable subset, preserving the input order.</returns>
+    public static List<PdfIndirectObject> KeepReachableFromTrailer(
+        IEnumerable<PdfIndirectObject> objects, PdfDictionary trailer)
+    {
+        ArgumentNullException.ThrowIfNull(objects);
+        ArgumentNullException.ThrowIfNull(trailer);
+
+        List<PdfIndirectObject> list = new List<PdfIndirectObject>(objects);
+        Dictionary<int, PdfPrimitive> byNumber = new Dictionary<int, PdfPrimitive>();
+        foreach (PdfIndirectObject obj in list)
+        {
+            byNumber[obj.Id.ObjectNumber] = obj.Value;
+        }
+
+        HashSet<int> reachable = new HashSet<int>();
+        Stack<PdfPrimitive> pending = new Stack<PdfPrimitive>();
+        pending.Push(trailer);
+        while (pending.Count > 0)
+        {
+            switch (pending.Pop())
+            {
+                case PdfReference r:
+                    if (reachable.Add(r.ObjectId.ObjectNumber)
+                        && byNumber.TryGetValue(r.ObjectId.ObjectNumber, out PdfPrimitive? target))
+                    {
+                        pending.Push(target);
+                    }
+
+                    break;
+                case PdfDictionary d:
+                    foreach (PdfName key in d.Keys)
+                    {
+                        pending.Push(d[key]);
+                    }
+
+                    break;
+                case PdfArray a:
+                    for (int i = 0; i < a.Count; i++)
+                    {
+                        pending.Push(a[i]);
+                    }
+
+                    break;
+                case PdfStream st:
+                    pending.Push(st.Dictionary);
+                    break;
+            }
+        }
+
+        List<PdfIndirectObject> kept = new List<PdfIndirectObject>(list.Count);
+        foreach (PdfIndirectObject obj in list)
+        {
+            if (reachable.Contains(obj.Id.ObjectNumber))
+            {
+                kept.Add(obj);
+            }
+        }
+
+        return kept;
+    }
 
     /// <summary>
     /// Writes a complete PDF file containing the given indirect objects.
@@ -56,6 +134,14 @@ public static class PdfWriter
     /// The trailer dictionary. <c>/Size</c> is computed automatically.
     /// <c>/Root</c> must be set by the caller.
     /// </param>
+    /// <remarks>
+    /// This low-level overload writes the object list it is given and has no
+    /// <see cref="T:Chuvadi.Pdf.Documents.PdfDocument"/> to inspect, so it applies
+    /// no signed-document guard of its own: a caller assembling objects that carry
+    /// a signature is responsible for the signature policy. Document-level write
+    /// paths (save, merge, stamp, repair and the rest) enforce that policy before
+    /// they reach here (3.37.0, D-632).
+    /// </remarks>
     public static void Write(
         Stream output,
         IEnumerable<PdfIndirectObject> objects,
@@ -70,22 +156,136 @@ public static class PdfWriter
     /// <param name="output">Writable output stream.</param>
     /// <param name="objects">Indirect objects to write.</param>
     /// <param name="trailer">Trailer dictionary with /Root.</param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source document.
+    /// Linearized output cannot yet carry encryption (3.37.0, D-421), so a
+    /// non-null lock throws <see cref="PdfEncryptionException"/> rather than
+    /// silently writing a decrypted copy. Null (the default) is the normal path.
+    /// </param>
+    /// <param name="allowSignatureInvalidation">
+    /// When <see langword="false"/> (the default) and the objects carry a digital
+    /// signature (a signed <c>/ByteRange</c> or a catalog <c>/Perms</c>),
+    /// linearizing is refused with
+    /// <see cref="LinearizedWriteNotSupportedException"/>, because renumbering the
+    /// file invalidates the signature (3.37.0, D-528). Set <see langword="true"/>
+    /// to linearize it anyway, producing a file whose signature no longer verifies.
+    /// </param>
+    /// <param name="onWarning">
+    /// Optional sink notified when a signed document is linearized under
+    /// <paramref name="allowSignatureInvalidation"/>: it receives a
+    /// <see cref="PdfWarningKind.SignaturesInvalidated"/> warning so the voided
+    /// signature is observable, since the writer has no <c>PdfDocument</c> of its
+    /// own (3.37.0, D-530). Null (the default) linearizes silently.
+    /// </param>
     /// <remarks>
     /// Per ISO 32000-1 Annex F, the output is laid out so that the first page
     /// can be rendered after reading only the file's prefix. Encryption is not
     /// yet supported in combination with linearization.
     /// </remarks>
+    /// <exception cref="PdfEncryptionException">
+    /// Thrown when <paramref name="preserveEncryption"/> is non-null, because
+    /// linearization cannot yet preserve a source document's encryption.
+    /// </exception>
+    /// <exception cref="LinearizedWriteNotSupportedException">
+    /// Thrown when the objects carry a signature and
+    /// <paramref name="allowSignatureInvalidation"/> is <see langword="false"/>.
+    /// </exception>
     public static void WriteLinearized(
         Stream output,
         IEnumerable<PdfIndirectObject> objects,
-        PdfDictionary trailer)
+        PdfDictionary trailer,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false,
+        Action<PdfWarning>? onWarning = null)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(objects);
         ArgumentNullException.ThrowIfNull(trailer);
+        if (preserveEncryption is not null)
+        {
+            throw new PdfEncryptionException(
+                "Linearized output cannot yet preserve source encryption; write without " +
+                "linearization to keep encryption, or linearize without a preserve lock.");
+        }
 
         List<PdfIndirectObject> list = new List<PdfIndirectObject>(objects);
+
+        // D-528/D-530: linearizing renumbers the file's objects, which invalidates
+        // any existing signature (a signed /ByteRange or a catalog /Perms). A
+        // signed document is refused unless the caller opts in; when it opts in,
+        // the voided signature is reported through onWarning (the writer has no
+        // PdfDocument through which to raise it otherwise).
+        if (ContainsSignature(list, trailer))
+        {
+            if (!allowSignatureInvalidation)
+            {
+                throw new LinearizedWriteNotSupportedException(
+                    "Linearizing rewrites and renumbers the whole file and would invalidate the document's "
+                    + "existing signature; pass allowSignatureInvalidation: true to linearize it anyway.");
+            }
+
+            onWarning?.Invoke(new PdfWarning(
+                PdfWarningKind.SignaturesInvalidated, null, "WriteLinearized",
+                "The document carried a digital signature; linearizing renumbered the file and invalidated it."));
+        }
+
+        // 3.37.0 (D-520): the linearized writer lays the file out per ISO
+        // 32000-1 Annex F — objects renumbered so each page's objects are
+        // consecutive, a first-page cross-reference section whose trailer
+        // chains to the main one, and a primary hint stream with page offset,
+        // shared object and (when there are outlines) outline hint tables. It
+        // builds the whole file in memory and checks it before writing; input
+        // it cannot lay out conformantly throws LinearizedWriteNotSupportedException
+        // and nothing is written.
         LinearizedWriter.Write(output, list, trailer);
+    }
+
+    // D-528 (broadened in D-530): whether the objects carry a digital signature.
+    // The writer has the whole file as a flat object list, so instead of walking
+    // the AcroForm field tree it scans every object for a signature value
+    // dictionary — one carrying a /ByteRange — which catches a signature reached
+    // through /AcroForm /Fields, through a page's /Annots, or at any nesting
+    // depth, with no depth cut-off that could answer "not signed". A non-empty
+    // catalog /Perms (usage-rights / DocMDP) counts too. This mirrors, at the
+    // object-list level, the fail-closed detector in PdfDocument.HasSignature, so
+    // the linearized writer (which has no PdfDocument) refuses the same shapes.
+    // Internal (D-632, F-2): PdfRepairer reuses it to guard a repaired signed file.
+    internal static bool ContainsSignature(List<PdfIndirectObject> objects, PdfDictionary trailer)
+    {
+        Dictionary<int, PdfPrimitive> byNumber = new Dictionary<int, PdfPrimitive>();
+        foreach (PdfIndirectObject obj in objects)
+        {
+            byNumber[obj.Id.ObjectNumber] = obj.Value;
+        }
+
+        PdfName byteRange = PdfName.Intern("ByteRange");
+        foreach (PdfIndirectObject obj in objects)
+        {
+            PdfDictionary? dict = obj.Value as PdfDictionary ?? (obj.Value as PdfStream)?.Dictionary;
+            if (dict is not null && dict.ContainsKey(byteRange))
+            {
+                return true;
+            }
+        }
+
+        if (Follow(trailer.TryGetValue(PdfName.Root, out PdfPrimitive? root) ? root : null, byNumber) is PdfDictionary catalog
+            && catalog.TryGetValue(PdfName.Intern("Perms"), out PdfPrimitive? permsValue)
+            && Follow(permsValue, byNumber) is PdfDictionary perms && perms.Count > 0)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static PdfPrimitive? Follow(PdfPrimitive? value, Dictionary<int, PdfPrimitive> byNumber)
+    {
+        for (int hops = 0; value is PdfReference reference && hops < 32; hops++)
+        {
+            value = byNumber.TryGetValue(reference.ObjectId.ObjectNumber, out PdfPrimitive? target) ? target : null;
+        }
+
+        return value is PdfStream stream ? stream.Dictionary : value;
     }
 
     /// <summary>
@@ -142,6 +342,18 @@ public static class PdfWriter
                 nameof(preserveEncryption));
         }
 
+        // D-523 C: work on a copy of the trailer. The writer adds /Size, /ID,
+        // /Info and /Encrypt as it goes; mutating the caller's dictionary would
+        // leak those into a trailer that is reused for a later write (a dangling
+        // /Info reference made Poppler reconstruct). The entries are shared by
+        // reference — only top-level keys are added — so the copy is cheap.
+        PdfDictionary callerTrailer = trailer;
+        trailer = new PdfDictionary(callerTrailer.Count);
+        foreach (PdfName key in callerTrailer.Keys)
+        {
+            trailer.Set(key, callerTrailer[key]);
+        }
+
         // Write PDF header.
         output.Write(PdfHeader, 0, PdfHeader.Length);
 
@@ -193,6 +405,20 @@ public static class PdfWriter
         }
         else if (preserveEncryption is not null)
         {
+            // D-421 (3.37.0): refuse to preserve a non-standard legacy RC4 key
+            // length (not a standard 128-bit key) rather than write it back. The
+            // 3.36.0 callers (PdfCompressor, PdfDocument.Save) already check this
+            // before calling; enforcing it here too covers every writer that
+            // threads a captured lock, so each one need not repeat the guard.
+            if ((preserveEncryption.Algorithm == EncryptionAlgorithm.Rc4_40
+                    || preserveEncryption.Algorithm == EncryptionAlgorithm.Rc4_128)
+                && preserveEncryption.KeyBits != 128)
+            {
+                throw new PdfEncryptionException(
+                    "Refusing to preserve a legacy RC4 key length that is not a standard 128-bit key; "
+                    + "re-save with AES instead.");
+            }
+
             // 3.36.0 (item 4): re-apply the source document's encryption. The
             // /Encrypt dictionary is written back verbatim (so every password,
             // permission and key-derivation entry is identical) and the source
@@ -721,21 +947,20 @@ public static class PdfWriter
         // short (0.1f is "0.1", not "0.100000001").
         string formatted = ShortestReal(value);
 
-        // 3.32.0 (D-278): G6 switches to an exponent (1E+06, 4.29496E+09,
-        // 1E-05) for large and tiny values, which is not PDF syntax. Such
-        // values are written in plain digits instead: whole numbers in full
-        // with ".0" (a 32-bit-overflowing integer read as a real round-trips
-        // exactly),
-        // others to 6 decimal places.
+        // 3.32.0 (D-278): .NET switches to an exponent (1E+06, 4.29496E+09,
+        // 1E-05, 1.23E-10) for large and tiny magnitudes, which is not PDF real
+        // syntax (ISO 32000-1 §7.3.3). D-525 A-2 (data integrity): expand the
+        // exponent into plain digits WITHOUT losing precision — shift the
+        // round-trip mantissa's decimal point by the exponent. The earlier path
+        // capped six decimals ("0.######"), so 0.00001234 became 0.000012 and
+        // 1E-07 collapsed to 0.0; now every digit the value carries is written.
         if (formatted.Contains('E') || formatted.Contains('e'))
         {
-            formatted = Math.Abs(value) >= 1 && value == Math.Floor(value) && Math.Abs(value) < 1e15
-                ? value.ToString("0", CultureInfo.InvariantCulture)
-                : value.ToString("0.######", CultureInfo.InvariantCulture);
+            formatted = ExpandExponent(formatted);
         }
 
         // Ensure a decimal point is present (PDF requires reals to have one).
-        if (!formatted.Contains('.') && !formatted.Contains('E') && !formatted.Contains('e'))
+        if (!formatted.Contains('.'))
         {
             formatted += ".0";
         }
@@ -743,32 +968,116 @@ public static class PdfWriter
         WriteAscii(output, formatted);
     }
 
-    private static string ShortestReal(double value)
+    // Rewrites a decimal string in scientific notation (e.g. "1.234E-05",
+    // "1.23E-10", "-1.5E+16") as plain fixed-point digits with no exponent and no
+    // loss: the shortest round-trip mantissa is kept whole and its decimal point
+    // is shifted by the exponent. PDF reals permit no exponent (ISO 32000-1
+    // §7.3.3), so this runs on every value .NET formats with one. Values beyond
+    // about 17 significant digits are already held as doubles by the reader, so
+    // they carry no more precision than this preserves.
+    private static string ExpandExponent(string s)
     {
-        string formatted = value.ToString("G9", CultureInfo.InvariantCulture);
-        for (int digits = 6; digits < 9; digits++)
+        int eIndex = s.IndexOf('E');
+        if (eIndex < 0)
         {
-            string candidate = value.ToString("G" + digits.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
-            if (double.TryParse(candidate, NumberStyles.Float, CultureInfo.InvariantCulture, out double back)
-                && Math.Abs(back - value) <= Math.Abs(value) * 1e-7)
-            {
-                formatted = candidate;
-                break;
-            }
+            eIndex = s.IndexOf('e');
         }
 
-        return formatted;
+        if (eIndex < 0)
+        {
+            return s;
+        }
+
+        string sign = string.Empty;
+        string mantissa = s.Substring(0, eIndex);
+        if (mantissa.StartsWith("-", StringComparison.Ordinal))
+        {
+            sign = "-";
+            mantissa = mantissa.Substring(1);
+        }
+        else if (mantissa.StartsWith("+", StringComparison.Ordinal))
+        {
+            mantissa = mantissa.Substring(1);
+        }
+
+        int exponent = int.Parse(s.Substring(eIndex + 1), CultureInfo.InvariantCulture);
+        int dot = mantissa.IndexOf('.');
+        string digits = dot < 0 ? mantissa : mantissa.Remove(dot, 1);
+        int pointPos = (dot < 0 ? mantissa.Length : dot) + exponent;
+
+        string result;
+        if (pointPos <= 0)
+        {
+            result = "0." + new string('0', -pointPos) + digits;
+        }
+        else if (pointPos >= digits.Length)
+        {
+            result = digits + new string('0', pointPos - digits.Length);
+        }
+        else
+        {
+            result = digits.Substring(0, pointPos) + "." + digits.Substring(pointPos);
+        }
+
+        return sign + result;
+    }
+
+    private static string ShortestReal(double value)
+    {
+        // D-523 A (data integrity): a real must never be written with fewer
+        // digits than it carries, or a value read from the source would change
+        // on save (e.g. 58.421211 must not become 58.42121). A value that
+        // originated in single precision — a clip edge or coordinate computed as
+        // a float — is written in its short single-precision form (so 0.1f stays
+        // "0.1", not "0.100000001"); every other value is written with full
+        // round-trip precision. .NET's default formatting is the shortest string
+        // that parses back to the exact value.
+        float single = (float)value;
+        if ((double)single == value)
+        {
+            string shortForm = single.ToString(CultureInfo.InvariantCulture);
+
+            // The short single-precision form reads back exactly (e.g. 612.5):
+            // shortest and lossless.
+            if (double.Parse(shortForm, CultureInfo.InvariantCulture) == value)
+            {
+                return shortForm;
+            }
+
+            // D-525 A-3 (data integrity): a value can equal a float exactly yet
+            // have a short float form that reads back as a DIFFERENT double once
+            // the magnitude is large (e.g. -1234567.25 → "-1234567.2"). A value
+            // that round-trips in 15 significant digits is a clean decimal — most
+            // likely read from the source — and is written in full so the save
+            // never changes it. Only a value that needs the full double precision
+            // to round-trip is genuine single-precision noise (a clip edge
+            // computed as a float, e.g. 0.1f) and keeps its short form (D-523).
+            if (double.Parse(value.ToString("G15", CultureInfo.InvariantCulture), CultureInfo.InvariantCulture) == value)
+            {
+                return value.ToString(CultureInfo.InvariantCulture);
+            }
+
+            return shortForm;
+        }
+
+        return value.ToString(CultureInfo.InvariantCulture);
     }
 
     private static string EncodeName(string name)
     {
-        // Encode characters that need #XX escaping in PDF names.
-        // PDF 32000-1:2008 §7.3.5.
+        // Encode every character that is not a regular character with #XX, per
+        // PDF 32000-1:2008 §7.3.5: the escape character '#', whitespace and
+        // non-ASCII (outside 33..126), AND the delimiters ( ) < > [ ] { } / %.
+        // D-523 B: a name whose value contains a delimiter (e.g. the MIME
+        // subtype "text/plain" seen in PDF/A-3 and e-invoice attachments) was
+        // written verbatim as /text/plain — two names — which shifts the
+        // surrounding dictionary's keys and corrupts the file. Escaping the
+        // delimiters writes it as /text#2Fplain, which reads back exactly.
         StringBuilder sb = new StringBuilder(name.Length);
 
         foreach (char c in name)
         {
-            if (c == '#' || c < 33 || c > 126)
+            if (c == '#' || c < 33 || c > 126 || IsNameDelimiter(c))
             {
                 sb.Append('#');
                 sb.Append(((int)c).ToString("X2", CultureInfo.InvariantCulture));
@@ -781,6 +1090,11 @@ public static class PdfWriter
 
         return sb.ToString();
     }
+
+    // The PDF delimiter characters (§7.2.2) — never regular characters, so they
+    // must be #XX-escaped inside a name.
+    private static bool IsNameDelimiter(char c) =>
+        c is '(' or ')' or '<' or '>' or '[' or ']' or '{' or '}' or '/' or '%';
 
     private static void WriteAscii(Stream output, string text)
     {

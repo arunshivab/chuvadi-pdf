@@ -203,4 +203,133 @@ public sealed class RasterRawImageTests
         DrawImageOp op = SingleImageOp(list);
         op.Image.Pixels.GetPixelBgra(0, 0).Should().Be(((byte)255, (byte)255, (byte)0, (byte)255));
     }
+
+    [Fact]
+    public void IccBasedCmyk_WithProfile_ConvertsThroughProfile()
+    {
+        // 3.37.0: a CMYK image in an ICCBased space whose profile maps K=0 inks
+        // to a neutral grey — cyan (C=255, K=0) decodes to grey (~119), not the
+        // math cyan (0,255,255).
+        byte[] samples = [255, 0, 0, 0];
+        PdfDictionary dict = ImageDict(1, 1, 8, "DeviceCMYK");
+        dict.Set(PdfName.Intern("ColorSpace"), IccCmyk(BuildCmykGreyProfile()));
+        PdfStream image = new(dict, samples);
+
+        DrawImageOp op = SingleImageOp(BuildWithImage(image));
+
+        (byte b, byte g, byte r, byte a) = op.Image.Pixels.GetPixelBgra(0, 0);
+        r.Should().BeInRange((byte)108, (byte)130, "L*=50 grey, not cyan");
+        g.Should().BeInRange((byte)108, (byte)130);
+        b.Should().BeInRange((byte)108, (byte)130);
+        a.Should().Be((byte)255);
+    }
+
+    [Fact]
+    public void IccBasedCmyk_EmptyProfile_FallsBackToMath()
+    {
+        // 3.37.0: an ICCBased CMYK space with no usable profile keeps the
+        // subtractive formula, so cyan -> RGB (0, 255, 255).
+        byte[] samples = [255, 0, 0, 0];
+        PdfDictionary dict = ImageDict(1, 1, 8, "DeviceCMYK");
+        dict.Set(PdfName.Intern("ColorSpace"), IccCmyk([]));
+        PdfStream image = new(dict, samples);
+
+        DrawImageOp op = SingleImageOp(BuildWithImage(image));
+
+        op.Image.Pixels.GetPixelBgra(0, 0).Should().Be(((byte)255, (byte)255, (byte)0, (byte)255));
+    }
+
+    private static PdfArray IccCmyk(byte[] profile)
+    {
+        PdfDictionary iccDict = new();
+        iccDict.Set(PdfName.Intern("N"), 4);
+        PdfArray colorSpace = new();
+        colorSpace.Add(PdfName.Intern("ICCBased"));
+        colorSpace.Add(new PdfStream(iccDict, profile));
+        return colorSpace;
+    }
+
+    // A minimal CMYK->Lab mft2 profile: 2^4 CLUT, K bit selects grey Lab(50,0,0)
+    // (legacy L* = 50*65280/100 = 32640) vs black; identity tables.
+    private static byte[] BuildCmykGreyProfile()
+    {
+        const int header = 128;
+        int bodyStart = (header + 4 + 12 + 3) & ~3;
+        const int inputChannels = 4;
+        const int outputChannels = 3;
+        const int entries = 2;
+        int nodes = 1 << inputChannels;
+
+        int matrixOff = bodyStart + 12;
+        int inTableOff = bodyStart + 52;
+        int clutOff = inTableOff + (inputChannels * entries * 2);
+        int outTableOff = clutOff + (nodes * outputChannels * 2);
+        int bodyEnd = outTableOff + (outputChannels * entries * 2);
+
+        byte[] d = new byte[bodyEnd];
+        Ascii(d, 16, "CMYK");
+        Ascii(d, 20, "Lab ");
+        Ascii(d, 36, "acsp");
+        U32(d, header, 1);
+        Ascii(d, header + 4, "A2B0");
+        U32(d, header + 8, bodyStart);
+        U32(d, header + 12, bodyEnd - bodyStart);
+        Ascii(d, bodyStart, "mft2");
+        d[bodyStart + 8] = inputChannels;
+        d[bodyStart + 9] = outputChannels;
+        d[bodyStart + 10] = 2;
+        for (int k = 0; k < 9; k++)
+        {
+            U32(d, matrixOff + (k * 4), k % 4 == 0 ? 0x00010000 : 0);
+        }
+
+        U16(d, bodyStart + 48, entries);
+        U16(d, bodyStart + 50, entries);
+        for (int c = 0; c < inputChannels; c++)
+        {
+            int off = inTableOff + (c * entries * 2);
+            U16(d, off, 0);
+            U16(d, off + 2, 65535);
+        }
+
+        for (int node = 0; node < nodes; node++)
+        {
+            int l = (node & 1) == 1 ? 0 : 32640;
+            int off = clutOff + (node * outputChannels * 2);
+            U16(d, off, l);
+            U16(d, off + 2, 32768);
+            U16(d, off + 4, 32768);
+        }
+
+        for (int c = 0; c < outputChannels; c++)
+        {
+            int off = outTableOff + (c * entries * 2);
+            U16(d, off, 0);
+            U16(d, off + 2, 65535);
+        }
+
+        return d;
+    }
+
+    private static void Ascii(byte[] d, int off, string s)
+    {
+        for (int i = 0; i < s.Length; i++)
+        {
+            d[off + i] = (byte)s[i];
+        }
+    }
+
+    private static void U32(byte[] d, int off, long v)
+    {
+        d[off] = (byte)(v >> 24);
+        d[off + 1] = (byte)(v >> 16);
+        d[off + 2] = (byte)(v >> 8);
+        d[off + 3] = (byte)v;
+    }
+
+    private static void U16(byte[] d, int off, int v)
+    {
+        d[off] = (byte)(v >> 8);
+        d[off + 1] = (byte)v;
+    }
 }

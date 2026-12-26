@@ -43,18 +43,21 @@ public sealed class HarfBuzzConformanceTests
     }
 
     [Fact]
-    public void FullCorpus_MatchesHarfBuzz_WhenProvided()
+    public void FullCorpus_MatchesHarfBuzz()
     {
-        // CHUVADI_HB_CORPUS points at a file from tools/shaping-data/hb_conformance.py full.
-        string? path = Environment.GetEnvironmentVariable("CHUVADI_HB_CORPUS");
-        if (string.IsNullOrEmpty(path))
-        {
-            return;
-        }
+        // The optional extended corpus (CHUVADI_HB_CORPUS, from
+        // tools/shaping-data/hb_conformance.py full) is used when present; D-508
+        // §D: otherwise fall back to the committed subset instead of returning
+        // early, so this test always runs against real data and can never pass
+        // vacuously. Either way every row must match HarfBuzz exactly.
+        string? envCorpus = Environment.GetEnvironmentVariable("CHUVADI_HB_CORPUS");
+        string path = string.IsNullOrEmpty(envCorpus) || !File.Exists(envCorpus)
+            ? Path.Combine(Fixtures, "HarfBuzzConformance.tsv")
+            : envCorpus;
 
         (int rows, List<string> failures) = Run(path, null);
 
-        rows.Should().BeGreaterThan(0);
+        rows.Should().BeGreaterThan(0, "the corpus must contain rows to check");
         failures.Take(20).Should().BeEmpty("{0} of {1} rows differ", failures.Count, rows);
     }
 

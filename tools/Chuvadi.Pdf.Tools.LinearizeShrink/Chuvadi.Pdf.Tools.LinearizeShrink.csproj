@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>chuvadi-linearize-shrink</AssemblyName>
+    <RootNamespace>Chuvadi.Pdf.Tools.LinearizeShrink</RootNamespace>
+    <OutputType>Exe</OutputType>
+    <Description>
+      Test-only tool (3.37.0, D-522). Shrinks a PDF whose linearized output draws a
+      qpdf --check warning to the smallest object graph that still draws it, by
+      greedy one-step reductions of the input. qpdf is run only on Chuvadi's own
+      linearized output, as a black-box checker.
+    </Description>
+    <IsPackable>false</IsPackable>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Primitives\Chuvadi.Pdf.Primitives.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Objects\Chuvadi.Pdf.Objects.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.IO\Chuvadi.Pdf.IO.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Documents\Chuvadi.Pdf.Documents.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Chuvadi.Pdf.Tools.LinearizeShrink.Tests" />
+  </ItemGroup>
+
+</Project>

@@ -1,13 +1,16 @@
 // Copyright 2025 Chuvadi Contributors
 // SPDX-License-Identifier: Apache-2.0
 // SPEC:  ISO 19005-1 §6.2.2 / ISO 19005-2 §6.2.4 — Output intent
-// PHASE: Phase 3 — PDF/A structural metadata
+// PHASE: Phase 3 — PDF/A structural metadata; 3.37.0 (#76) CMYK output intent
 //
 // Builds the PDF/A OutputIntent dictionary and its embedded DestOutputProfile
 // (an ICC stream). The subtype /S is GTS_PDFA1 for both PDF/A-1 and PDF/A-2.
+// The DestOutputProfile's /N is read from the ICC profile header's data colour
+// space signature, so a Gray, RGB or CMYK output profile is labelled correctly.
 
 using System;
 using System.Collections.Generic;
+using System.Text;
 using Chuvadi.Pdf.Objects;
 using Chuvadi.Pdf.Primitives;
 
@@ -23,7 +26,8 @@ internal static class OutputIntentBuilder
     /// <summary>
     /// Builds an sRGB output intent with an embedded ICC profile.
     /// </summary>
-    /// <param name="iccProfile">The ICC profile bytes (RGB, 3 components).</param>
+    /// <param name="iccProfile">The ICC profile bytes (Gray, RGB or CMYK; the
+    /// component count <c>/N</c> is read from the profile header).</param>
     /// <param name="conditionIdentifier">The OutputConditionIdentifier (e.g. "sRGB IEC61966-2.1").</param>
     /// <param name="registryName">Optional registry name.</param>
     /// <param name="allocate">Allocates a fresh object id.</param>
@@ -41,7 +45,7 @@ internal static class OutputIntentBuilder
 
         PdfObjectId iccId = allocate();
         PdfDictionary iccDict = new PdfDictionary();
-        iccDict.Set(PdfName.Intern("N"), 3);
+        iccDict.Set(PdfName.Intern("N"), ComponentCount(iccProfile));
         PdfIndirectObject iccObject = new PdfIndirectObject(iccId, new PdfStream(iccDict, iccProfile));
 
         PdfDictionary intent = new PdfDictionary();
@@ -57,5 +61,24 @@ internal static class OutputIntentBuilder
         intent.Set(PdfName.Intern("DestOutputProfile"), new PdfReference(iccId));
 
         return new Result(intent, new List<PdfIndirectObject> { iccObject });
+    }
+
+    // The component count for the DestOutputProfile's /N, read from the ICC
+    // profile header's data colour space signature (bytes 16-19): GRAY -> 1,
+    // CMYK -> 4, RGB and anything else -> 3.
+    private static int ComponentCount(byte[] iccProfile)
+    {
+        if (iccProfile.Length < 20)
+        {
+            return 3;
+        }
+
+        string space = Encoding.ASCII.GetString(iccProfile, 16, 4);
+        return space switch
+        {
+            "GRAY" => 1,
+            "CMYK" => 4,
+            _ => 3,
+        };
     }
 }

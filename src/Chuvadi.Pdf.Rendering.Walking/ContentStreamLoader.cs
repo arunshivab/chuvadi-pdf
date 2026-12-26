@@ -38,8 +38,16 @@ internal static class ContentStreamLoader
     /// <param name="contents">The page's /Contents value.</param>
     /// <param name="objects">The document's objects.</param>
     /// <param name="pageNumber">The 1-based page number for the warning, or null.</param>
+    /// <param name="viewerStyleJoin">
+    /// When <see langword="false"/> (the default, spec-correct) the page's content
+    /// streams are joined with a whitespace separator per PDF §7.8.2, never
+    /// altering the stream bytes. When <see langword="true"/> the separator is
+    /// omitted, so a string literal mistakenly split across two streams joins
+    /// without a gap — matching Poppler for such malformed files (3.37.0,
+    /// backlog #73, D-437).
+    /// </param>
     /// <returns>The decoded content bytes.</returns>
-    internal static byte[] Load(PdfPrimitive? contents, PdfObjectStore objects, int? pageNumber = null)
+    internal static byte[] Load(PdfPrimitive? contents, PdfObjectStore objects, int? pageNumber = null, bool viewerStyleJoin = false)
     {
         ArgumentNullException.ThrowIfNull(objects);
 
@@ -64,7 +72,7 @@ internal static class ContentStreamLoader
                 {
                     byte[] decoded = DecodePageContent(part, array[i], objects, pageNumber);
                     merged.Write(decoded, 0, decoded.Length);
-                    if (i < array.Count - 1)
+                    if (i < array.Count - 1 && !viewerStyleJoin)
                     {
                         merged.WriteByte((byte)' ');
                     }

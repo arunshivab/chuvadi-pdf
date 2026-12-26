@@ -27,31 +27,35 @@ namespace Chuvadi.Pdf.Documents;
 internal static class PdfWriteGuard
 {
     /// <summary>Runs <paramref name="work"/> for one source document.</summary>
-    internal static void Run(PdfDocument document, string action, Action work) =>
+    internal static void Run(PdfDocument document, string action, Action work,
+        bool allowSignatureInvalidation = false, bool checkSignatures = true) =>
         Run(new[] { document }, action, () =>
         {
             work();
             return true;
-        });
+        }, allowSignatureInvalidation, checkSignatures);
 
     /// <summary>Runs <paramref name="work"/> for one source document and returns its result.</summary>
-    internal static T Run<T>(PdfDocument document, string action, Func<T> work) =>
-        Run(new[] { document }, action, work);
+    internal static T Run<T>(PdfDocument document, string action, Func<T> work,
+        bool allowSignatureInvalidation = false, bool checkSignatures = true) =>
+        Run(new[] { document }, action, work, allowSignatureInvalidation, checkSignatures);
 
     /// <summary>Runs <paramref name="work"/> for several source documents.</summary>
-    internal static void Run(IEnumerable<PdfDocument> documents, string action, Action work) =>
+    internal static void Run(IEnumerable<PdfDocument> documents, string action, Action work,
+        bool allowSignatureInvalidation = false, bool checkSignatures = true) =>
         Run(documents, action, () =>
         {
             work();
             return true;
-        });
+        }, allowSignatureInvalidation, checkSignatures);
 
     /// <summary>
     /// Runs <paramref name="work"/> for several source documents and returns
     /// its result. Each distinct limits object opens one nested scope.
     /// </summary>
-    internal static T Run<T>(IEnumerable<PdfDocument> documents, string action, Func<T> work) =>
-        Run(documents, action, work, passThrough: null);
+    internal static T Run<T>(IEnumerable<PdfDocument> documents, string action, Func<T> work,
+        bool allowSignatureInvalidation = false, bool checkSignatures = true) =>
+        Run(documents, action, work, passThrough: null, allowSignatureInvalidation, checkSignatures);
 
     /// <summary>
     /// Runs <paramref name="work"/> for several source documents and returns
@@ -59,13 +63,32 @@ internal static class PdfWriteGuard
     /// exception types (for assemblies whose own exceptions are not
     /// <see cref="PdfException"/>s).
     /// </summary>
-    internal static T Run<T>(IEnumerable<PdfDocument> documents, string action, Func<T> work, Func<Exception, bool>? passThrough)
+    /// <remarks>
+    /// 3.37.0 (D-530): unless <paramref name="checkSignatures"/> is
+    /// <see langword="false"/>, every write path refuses a signed source document
+    /// (<see cref="SignedDocumentModificationException"/>) — because a full
+    /// rewrite renumbers its objects and invalidates the signature — unless
+    /// <paramref name="allowSignatureInvalidation"/> is set, in which case the
+    /// voided signature is reported through the document's warning sink. Paths
+    /// that own their signature handling (redaction, which must detect late to
+    /// keep its catalog-pruning report correct, and compression, which skips
+    /// rather than throws) pass <paramref name="checkSignatures"/> =
+    /// <see langword="false"/>.
+    /// </remarks>
+    internal static T Run<T>(IEnumerable<PdfDocument> documents, string action, Func<T> work, Func<Exception, bool>? passThrough,
+        bool allowSignatureInvalidation = false, bool checkSignatures = true)
     {
         List<PdfWorkScope> scopes = new List<PdfWorkScope>();
         HashSet<PdfLimits> seen = new HashSet<PdfLimits>(ReferenceEqualityComparer.Instance);
+        List<PdfDocument> documentList = new List<PdfDocument>(documents ?? Array.Empty<PdfDocument>());
         try
         {
-            foreach (PdfDocument document in documents ?? Array.Empty<PdfDocument>())
+            if (checkSignatures)
+            {
+                GuardSignatures(documentList, action, allowSignatureInvalidation);
+            }
+
+            foreach (PdfDocument document in documentList)
             {
                 if (document?.Objects.Limits is PdfLimits limits && seen.Add(limits))
                 {
@@ -90,6 +113,30 @@ internal static class PdfWriteGuard
             {
                 scopes[i].Dispose();
             }
+        }
+    }
+
+    // 3.37.0 (D-530): refuse (or, on opt-in, report) a signed source document on
+    // any write path routed through the guard. The detector is fail-closed
+    // (PdfDocument.HasSignature), so an unreadable signature structure counts as
+    // signed.
+    private static void GuardSignatures(List<PdfDocument> documents, string action, bool allowSignatureInvalidation)
+    {
+        foreach (PdfDocument document in documents)
+        {
+            if (document is null || !document.IsSigned)
+            {
+                continue;
+            }
+
+            if (!allowSignatureInvalidation)
+            {
+                throw new SignedDocumentModificationException();
+            }
+
+            document.OnWarning?.Invoke(new PdfWarning(
+                PdfWarningKind.SignaturesInvalidated, null, action,
+                "The document carried a digital signature; the operation rewrote the file and invalidated it."));
         }
     }
 

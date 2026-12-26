@@ -10,7 +10,7 @@ namespace Chuvadi.Pdf.Operations;
 
 /// <summary>
 /// Identifies a single source page for
-/// <see cref="PageOperations.Assemble(System.IO.Stream, System.Collections.Generic.IReadOnlyList{PageSelector})"/>:
+/// <see cref="PageOperations.Assemble(System.IO.Stream, System.Collections.Generic.IReadOnlyList{PageSelector}, Chuvadi.Pdf.Encryption.SourceEncryptionLock, bool)"/>:
 /// a source document paired with a zero-based page index. The same selector — or
 /// the same document with different indices — may appear any number of times in
 /// an assembly list, which is how duplicate and interleaved output pages are

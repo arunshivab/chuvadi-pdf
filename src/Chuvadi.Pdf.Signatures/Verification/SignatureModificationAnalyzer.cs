@@ -254,6 +254,18 @@ internal static class SignatureModificationAnalyzer
         foreach (XrefEntry entry in addedEntries)
         {
             PdfPrimitive current = now.ResolveById(entry.ObjectId);
+
+            // 3.37.0 (D-434, Tier 0 / SIG-13): an added signature-field widget
+            // that is still empty (unsigned) but paints a large part of its page
+            // with its own appearance is a visual overlay attack, not a benign
+            // new signature field — it changes what a reader sees. Flag it rather
+            // than waving it through as a signature part.
+            if (current is PdfDictionary addedWidget && IsOverlaySignatureWidget(addedWidget, signatureWidgets, entry.ObjectNumber, now))
+            {
+                return "object " + entry.ObjectNumber
+                    + " adds an unsigned signature-field widget that covers its page with its own appearance.";
+            }
+
             if ((current is PdfStream stream && IsXrefOrObjectStream(stream)) || addedSignatureParts.Contains(entry.ObjectNumber))
             {
                 continue;
@@ -337,6 +349,79 @@ internal static class SignatureModificationAnalyzer
         }
 
         return where + " changed.";
+    }
+
+    // 3.37.0 (D-434, Tier 0 / SIG-13): true for an added signature-field widget
+    // that is unsigned (no /V on the widget's field) yet carries an appearance
+    // (/AP) whose /Rect covers at least half of its page — the overlay attack.
+    // A normal signature box is a small fraction of the page, so a legitimate
+    // empty field added for a later signer is not flagged.
+    private static bool IsOverlaySignatureWidget(PdfDictionary widget, HashSet<int> signatureWidgets, int number, PdfObjectStore now)
+    {
+        if (!signatureWidgets.Contains(number) || !widget.ContainsKey(Ap))
+        {
+            return false;
+        }
+
+        bool unsigned;
+        if (widget.ContainsKey(Ft))
+        {
+            unsigned = !widget.ContainsKey(V);
+        }
+        else if (widget.TryGetValue(Parent, out PdfPrimitive? parent) && now.Resolve(parent) is PdfDictionary field)
+        {
+            unsigned = !field.ContainsKey(V);
+        }
+        else
+        {
+            unsigned = true;
+        }
+
+        if (!unsigned)
+        {
+            return false;
+        }
+
+        double pageArea = PageAreaOf(widget, now);
+        return pageArea > 0 && RectAreaOf(widget, now) >= pageArea * 0.5;
+    }
+
+    private static double NumberOf(PdfPrimitive? primitive) => primitive switch
+    {
+        PdfInteger i => i.Value,
+        PdfReal r => r.Value,
+        _ => double.NaN,
+    };
+
+    private static double RectAreaOf(PdfDictionary widget, PdfObjectStore now)
+    {
+        if (widget.TryGetValue(PdfName.Intern("Rect"), out PdfPrimitive? value) && now.Resolve(value) is PdfArray r && r.Count == 4)
+        {
+            double w = Math.Abs(NumberOf(now.Resolve(r[2])) - NumberOf(now.Resolve(r[0])));
+            double h = Math.Abs(NumberOf(now.Resolve(r[3])) - NumberOf(now.Resolve(r[1])));
+            if (!double.IsNaN(w) && !double.IsNaN(h))
+            {
+                return w * h;
+            }
+        }
+
+        return 0;
+    }
+
+    private static double PageAreaOf(PdfDictionary widget, PdfObjectStore now)
+    {
+        if (widget.TryGetValue(PdfName.Intern("P"), out PdfPrimitive? pageValue) && now.Resolve(pageValue) is PdfDictionary page
+            && page.TryGetValue(PdfName.Intern("MediaBox"), out PdfPrimitive? boxValue) && now.Resolve(boxValue) is PdfArray mb && mb.Count == 4)
+        {
+            double w = Math.Abs(NumberOf(now.Resolve(mb[2])) - NumberOf(now.Resolve(mb[0])));
+            double h = Math.Abs(NumberOf(now.Resolve(mb[3])) - NumberOf(now.Resolve(mb[1])));
+            if (w > 0 && h > 0 && !double.IsNaN(w) && !double.IsNaN(h))
+            {
+                return w * h;
+            }
+        }
+
+        return 612.0 * 792.0;
     }
 
     // A widget's field (itself, or its /Parent) had no /V when signed.

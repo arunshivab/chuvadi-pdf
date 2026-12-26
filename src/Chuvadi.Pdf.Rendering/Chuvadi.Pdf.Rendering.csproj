@@ -13,6 +13,12 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Test-only: exposes the internal PaintOpObserver seam (3.37.0 cp6, D-715) so
+         a test can cancel from inside the paint phase. No public API change. -->
+    <InternalsVisibleTo Include="Chuvadi.Pdf.Rendering.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Chuvadi.Pdf.Rendering.DisplayList\Chuvadi.Pdf.Rendering.DisplayList.csproj" />
     <ProjectReference Include="..\Chuvadi.Pdf.Rendering.Raster\Chuvadi.Pdf.Rendering.Raster.csproj" />
     <ProjectReference Include="..\Chuvadi.Pdf.Graphics\Chuvadi.Pdf.Graphics.csproj" />

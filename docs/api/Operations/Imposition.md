@@ -14,6 +14,26 @@ public static class Imposition
 
 ## Methods
 
+### `Booklet`
+
+__static__
+
+```csharp
+static void Booklet(Stream output, PdfDocument source, BookletOptions options, EncryptionOptions? encryption) => Booklet(output, source, options, encryption, null, false)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `NUp`
+
+__static__
+
+```csharp
+static void NUp(Stream output, PdfDocument source, NUpOptions options, EncryptionOptions? encryption) => NUp(output, source, options, encryption, null, false)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
 ### `NUp`
 
 __static__
@@ -35,7 +55,7 @@ Lays out the source pages as an N-up grid and writes the result.
 __static__
 
 ```csharp
-static void NUp(Stream output, PdfDocument source, NUpOptions options, EncryptionOptions? encryption)
+static void NUp(Stream output, PdfDocument source, NUpOptions options, EncryptionOptions? encryption, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false)
 ```
 
 Lays out the source pages as an N-up grid and writes the result, optionally encrypted.
@@ -46,6 +66,8 @@ Lays out the source pages as an N-up grid and writes the result, optionally encr
 - `source` — The source document.
 - `options` — The grid layout options.
 - `encryption` — The encryption options, or null for no encryption.
+- `preserveEncryption` — A lock captured from an encrypted source (`PdfDocument.CaptureEncryptionLock`) to keep its encryption on the output (3.37.0, D-421); null writes the output unencrypted, as before. Mutually exclusive with `encryption`.
+- `allowSignatureInvalidation` — When `false` (the default) and the source carries a digital signature, the write is refused with a `SignedDocumentModificationException`, because rewriting the file invalidates the signature; pass `true` to rewrite anyway, reporting the voided signature through `OnWarning` (3.37.0, D-530).
 
 ### `Booklet`
 
@@ -68,7 +90,7 @@ Lays out the source pages as a 2-up saddle-stitch booklet and writes the result.
 __static__
 
 ```csharp
-static void Booklet(Stream output, PdfDocument source, BookletOptions options, EncryptionOptions? encryption)
+static void Booklet(Stream output, PdfDocument source, BookletOptions options, EncryptionOptions? encryption, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false)
 ```
 
 Lays out the source pages as a 2-up saddle-stitch booklet and writes the result, optionally encrypted.
@@ -79,6 +101,8 @@ Lays out the source pages as a 2-up saddle-stitch booklet and writes the result,
 - `source` — The source document.
 - `options` — The booklet layout options.
 - `encryption` — The encryption options, or null for no encryption.
+- `preserveEncryption` — A lock captured from an encrypted source (`PdfDocument.CaptureEncryptionLock`) to keep its encryption on the output (3.37.0, D-421); null writes the output unencrypted, as before. Mutually exclusive with `encryption`.
+- `allowSignatureInvalidation` — When `false` (the default) and the source carries a digital signature, the write is refused with a `SignedDocumentModificationException`, because rewriting the file invalidates the signature; pass `true` to rewrite anyway, reporting the voided signature through `OnWarning` (3.37.0, D-530).
 
 ### `PlanNUp`
 

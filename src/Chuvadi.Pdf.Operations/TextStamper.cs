@@ -10,6 +10,7 @@ using System.IO;
 using System.Text;
 using Chuvadi.Pdf.Authoring;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.Objects;
 using Chuvadi.Pdf.Primitives;
@@ -26,6 +27,13 @@ namespace Chuvadi.Pdf.Operations;
 /// </summary>
 public static class TextStamper
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Apply(Stream output, PdfDocument document, IEnumerable<int>? pageIndices, string template, StampAnchor anchor, double marginX, double marginY, double fontSize, ColorF color, string? filePath, DateTimeOffset? timestamp, byte[]? fontData) => Apply(output, document, pageIndices, template, anchor, marginX, marginY, fontSize, color, filePath, timestamp, fontData, null, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Apply(Stream output, PdfDocument document, IEnumerable<int>? pageIndices, string template, StampAnchor anchor, double marginX, double marginY, double fontSize, ColorF color, StampNumbering numbering, string? filePath, DateTimeOffset? timestamp, byte[]? fontData) => Apply(output, document, pageIndices, template, anchor, marginX, marginY, fontSize, color, numbering, filePath, timestamp, fontData, null, false);
+
     /// <summary>
     /// Stamps <paramref name="template"/> onto the requested pages.
     /// </summary>
@@ -50,6 +58,11 @@ public static class TextStamper
     /// Bytes of a TrueType/OpenType font to use as the primary face (shaped and
     /// subset-embedded), or null to use the LiPi Sans face for each script.
     /// </param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// </param>
     /// <exception cref="ArgumentNullException">
     /// Thrown when <paramref name="output"/>, <paramref name="document"/>, or
     /// <paramref name="template"/> is null.
@@ -60,6 +73,7 @@ public static class TextStamper
     /// faces with a Noto Emoji fallback — so it is no longer restricted to the
     /// Helvetica WinAnsi repertoire and is always embedded.
     /// </remarks>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
     public static void Apply(
         Stream output,
         PdfDocument document,
@@ -72,7 +86,9 @@ public static class TextStamper
         ColorF color,
         string? filePath = null,
         DateTimeOffset? timestamp = null,
-        byte[]? fontData = null)
+        byte[]? fontData = null,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "stamped", () =>
         {
@@ -105,8 +121,8 @@ public static class TextStamper
                 EmitStamp(writer, composer, pageIndex, page, text, anchor, marginX, marginY, fontSize, color);
             }
 
-            writer.Write(output);
-        });
+            writer.Write(output, null, preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     /// <summary>
@@ -137,6 +153,11 @@ public static class TextStamper
     /// Bytes of a TrueType/OpenType font to use as the primary face (shaped and
     /// subset-embedded), or null to use the LiPi Sans face for each script.
     /// </param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// </param>
     /// <exception cref="ArgumentNullException">
     /// Thrown when <paramref name="output"/>, <paramref name="document"/>,
     /// <paramref name="template"/>, or <paramref name="numbering"/> is null.
@@ -147,7 +168,8 @@ public static class TextStamper
     /// faces with a Noto Emoji fallback — so it is no longer restricted to the
     /// Helvetica WinAnsi repertoire and is always embedded.
     /// </remarks>
-    public static void Apply(Stream output, PdfDocument document, IEnumerable<int>? pageIndices, string template, StampAnchor anchor, double marginX, double marginY, double fontSize, ColorF color, StampNumbering numbering, string? filePath = null, DateTimeOffset? timestamp = null, byte[]? fontData = null)
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
+    public static void Apply(Stream output, PdfDocument document, IEnumerable<int>? pageIndices, string template, StampAnchor anchor, double marginX, double marginY, double fontSize, ColorF color, StampNumbering numbering, string? filePath = null, DateTimeOffset? timestamp = null, byte[]? fontData = null, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "stamped", () =>
         {
@@ -188,8 +210,8 @@ public static class TextStamper
                 EmitStamp(writer, composer, pageIndex, page, text, anchor, marginX, marginY, fontSize, color);
             }
 
-            writer.Write(output);
-        });
+            writer.Write(output, null, preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // 3.36.0 (D-412): draws one line of stamp text on a page through the shared

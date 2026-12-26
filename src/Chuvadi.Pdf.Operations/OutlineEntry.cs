@@ -72,7 +72,7 @@ public sealed class OutlineEntry
     /// </summary>
     /// <param name="source">
     /// The bookmark as <c>OutlineReader.GetOutlines</c> read it from the same
-    /// document that is passed to <see cref="OutlineWriter.Apply"/>.
+    /// document that is passed to <see cref="OutlineWriter.Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Operations.OutlineEntry})"/>.
     /// </param>
     /// <param name="title">The bookmark's display title.</param>
     /// <param name="children">The nested child bookmarks.</param>

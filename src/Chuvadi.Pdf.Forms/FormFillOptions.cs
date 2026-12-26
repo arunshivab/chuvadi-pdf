@@ -4,6 +4,7 @@
 //        §12.7.4.4 (/Opt)
 // PHASE: 3.34.0 (D-342, D-358, D-362) — FormFiller options.
 
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.IO;
 
 namespace Chuvadi.Pdf.Forms;
@@ -18,6 +19,15 @@ public sealed class FormFillOptions
     /// encrypted; pass the encryption again to keep the form protected.
     /// </summary>
     public EncryptionOptions? Encryption { get; init; }
+
+    /// <summary>
+    /// Gets a lock captured from an encrypted source
+    /// (<see cref="Documents.PdfDocument.CaptureEncryptionLock"/>) to keep its
+    /// encryption on the filled copy (3.37.0, D-421), or null (the default) to
+    /// write unencrypted. Ignored when <see cref="Encryption"/> is set (that
+    /// encryption is applied instead).
+    /// </summary>
+    public SourceEncryptionLock? PreserveEncryption { get; init; }
 
     /// <summary>
     /// Gets what happens to a name that matches no field (3.34.0). The default,

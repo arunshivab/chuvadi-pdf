@@ -10,6 +10,7 @@ using System.IO;
 using System.Text;
 using Chuvadi.Pdf.Content;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Filters;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.IO;
@@ -50,20 +51,31 @@ namespace Chuvadi.Pdf.Operations;
 /// </remarks>
 public static class PageCropper
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Crop(Stream output, PdfDocument document, IReadOnlyList<PageCrop> crops) => Crop(output, document, crops, null, false);
+
     /// <summary>Crops the requested pages of <paramref name="document"/> and writes the result to <paramref name="output"/>.</summary>
     /// <param name="output">The stream the cropped document is written to.</param>
     /// <param name="document">The source document.</param>
     /// <param name="crops">The pages to crop and the rectangle each is confined to.</param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// </param>
     /// <exception cref="ArgumentNullException">Thrown when any argument is null.</exception>
-    public static void Crop(Stream output, PdfDocument document, IReadOnlyList<PageCrop> crops)
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
+    public static void Crop(Stream output, PdfDocument document, IReadOnlyList<PageCrop> crops, SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "cropped", () =>
         {
             ArgumentNullException.ThrowIfNull(output);
             ArgumentNullException.ThrowIfNull(document);
             ArgumentNullException.ThrowIfNull(crops);
-            new Worker(document, crops).Write(output);
-        });
+            new Worker(document, crops).Write(output, preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // ── Implementation ────────────────────────────────────────────────────
@@ -120,7 +132,7 @@ public static class PageCropper
             }
         }
 
-        internal void Write(Stream output)
+        internal void Write(Stream output, SourceEncryptionLock? preserveEncryption)
         {
             Dictionary<int, PdfObjectId> pageIds = PageTree.BuildIndexToIdMap(_document);
             PdfObjectId catalogId = FindCatalogId();
@@ -165,7 +177,7 @@ public static class PageCropper
                 all = OmitUnreachableCandidates(all, trailer);
             }
 
-            PdfWriter.Write(output, all, trailer);
+            PdfWriter.Write(output, all, trailer, null, preserveEncryption: preserveEncryption);
         }
 
         private void ProcessPage(int pageIndex, PdfObjectId pageId, PageCrop crop)

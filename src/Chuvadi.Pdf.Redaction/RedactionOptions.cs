@@ -109,4 +109,19 @@ public sealed class RedactionOptions
     /// is nothing to check them against.
     /// </summary>
     public bool KeepAttachments { get; init; }
+
+    /// <summary>
+    /// Gets or initialises whether redacting a document that carries a digital
+    /// signature (a signed <c>/ByteRange</c> or a catalog <c>/Perms</c>) is
+    /// allowed (3.37.0, D-528). Default: <see langword="false"/>, so a signed
+    /// document is refused with
+    /// <see cref="Chuvadi.Pdf.Documents.SignedDocumentModificationException"/>,
+    /// because redaction rewrites the file and invalidates the signature. Set to
+    /// <see langword="true"/> to redact it anyway (producing a file whose signature
+    /// may no longer verify — depending on the document, the signature is either
+    /// dropped or left in place over a byte range the rewrite has changed);
+    /// the voided signature is then reported through
+    /// <see cref="RedactionReport.SignaturesInvalidated"/>.
+    /// </summary>
+    public bool AllowSignatureInvalidation { get; init; }
 }

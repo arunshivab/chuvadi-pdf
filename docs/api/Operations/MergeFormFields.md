@@ -2,7 +2,7 @@
 
 **Enum** in `Chuvadi.Pdf.Operations` (Operations)
 
-How `PageOperations.Merge(System.IO.Stream, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Documents.PdfDocument}, MergeOptions)` carries the inputs' form fields (`MergeOptions.FormFields`).
+How `PageOperations.Merge(System.IO.Stream, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Documents.PdfDocument}, MergeOptions, bool)` carries the inputs' form fields (`MergeOptions.FormFields`).
 
 ```csharp
 public enum MergeFormFields

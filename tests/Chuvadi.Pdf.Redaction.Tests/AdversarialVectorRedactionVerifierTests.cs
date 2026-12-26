@@ -162,6 +162,16 @@ public sealed class AdversarialVectorRedactionVerifierTests
 
             prev = (x, y);
         }
+
+        // D-508 item 2: the implicit CLOSING edge added by "s" IS subtracted. The
+        // subtractor models the close as an explicit segment (Subpath.Close adds
+        // last->start), so EmitClippedPath cuts it like any other edge: the
+        // output keeps (400,760)->(255.5,714.6) and (159.8,684.5)->(50,650), both
+        // clearing the region, and drops the crossing middle. The extracted
+        // l-segments above therefore cover the closing edge too, and a render
+        // repro (VectorRedactionRenderReproTests) confirms no stroke ink survives
+        // in the region. The earlier "appears NOT subtracted" worry was a
+        // mis-modelled expected output, not a real leak.
     }
 
     // ── 6. Form XObject: quads must map through BaseCtm correctly ─────────

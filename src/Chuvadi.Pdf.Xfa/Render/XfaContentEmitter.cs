@@ -108,10 +108,18 @@ internal static class XfaContentEmitter
 
     private static void EmitText(PageBuilder page, XfaBox box)
     {
-        string fontName = ResolveFontName(box.Font);
         double size = box.Font?.Size > 0 ? box.Font.Size : DefaultFontSize;
         Color color = ParseColor(box.Font?.Color) ?? Colors.Black;
-        string text = ForStandardFont(box.Text!);
+
+        // 3.37.0 (backlog #80): separators collapse to a space either way. If any
+        // character is outside WinAnsi (Tamil/Indic and other scripts), draw the
+        // run with the automatic LiPi faces so real glyphs appear instead of '?';
+        // WinAnsi-only text keeps its standard font, so existing forms are
+        // byte-identical.
+        string cleaned = CollapseSeparators(box.Text!);
+        bool useLipi = HasNonWinAnsi(cleaned);
+        string fontName = useLipi ? LipiLogicalFont : ResolveFontName(box.Font);
+        string text = useLipi ? cleaned : ForStandardFont(cleaned);
 
         double textWidth = EstimateTextWidth(text, size);
         double x = box.HAlign switch
@@ -131,6 +139,55 @@ internal static class XfaContentEmitter
         };
 
         page.DrawText(text, x, y, fontName, size, color);
+    }
+
+    // The logical name that makes PageBuilder.DrawText select the bundled LiPi
+    // faces per script (registered via PdfDocumentBuilder.UseLipiFonts).
+    private const string LipiLogicalFont = "Lipi";
+
+    // Replaces line/paragraph separators with a space, leaving every other
+    // character intact (XFA boxes render as a single run).
+    private static string CollapseSeparators(string text)
+    {
+        System.Text.StringBuilder? sb = null;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char ch = text[i];
+            UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(ch);
+            if (category is UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator)
+            {
+                sb ??= new System.Text.StringBuilder(text, 0, i, text.Length);
+                sb.Append(' ');
+                continue;
+            }
+
+            sb?.Append(ch);
+        }
+
+        return sb?.ToString() ?? text;
+    }
+
+    // True when any character is outside WinAnsiEncoding (so a standard font
+    // could not draw it), e.g. Tamil or other Indic scripts.
+    private static bool HasNonWinAnsi(string text)
+    {
+        for (int i = 0; i < text.Length; i++)
+        {
+            char ch = text[i];
+            bool pair = char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]);
+            int scalar = pair ? char.ConvertToUtf32(ch, text[i + 1]) : ch;
+            if (!WinAnsiEncoding.CanEncode(scalar))
+            {
+                return true;
+            }
+
+            if (pair)
+            {
+                i++;
+            }
+        }
+
+        return false;
     }
 
     // 3.35.0 (AUT-01): the form's text is drawn with a standard font, which

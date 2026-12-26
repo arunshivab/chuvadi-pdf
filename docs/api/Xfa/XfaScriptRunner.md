@@ -10,12 +10,42 @@ public static class XfaScriptRunner
 
 ## Methods
 
+### `RunValidate`
+
+__static__
+
+```csharp
+static XfaValidationResult RunValidate(XfaNode root, XfaScriptHost host) => RunValidate(root, host, null)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `RunCalculate`
+
+__static__
+
+```csharp
+static void RunCalculate(XfaNode root, XfaScriptHost host) => RunCalculate(root, host, null)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
 ### `RunInitialize`
 
 __static__
 
 ```csharp
-static void RunInitialize(XfaNode root, XfaScriptHost host)
+static void RunInitialize(XfaNode root, XfaScriptHost host) => RunInitialize(root, host, null)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `RunInitialize`
+
+__static__
+
+```csharp
+static void RunInitialize(XfaNode root, XfaScriptHost host, ICollection<string>? diagnostics = null)
 ```
 
 Runs all `initialize` scripts across the tree, in document order. Each script's writes (typically `this.rawValue = ...`) mutate the model so later layout and rendering observe the computed values.
@@ -24,13 +54,14 @@ Runs all `initialize` scripts across the tree, in document order. Each script's 
 
 - `root` — The template root.
 - `host` — The scripting host bound to the same root. <exception cref="ArgumentNullException">A required argument is null.</exception>
+- `diagnostics` — Optional sink that receives a message for each script skipped because it failed or exhausted the budget; null keeps the skips silent.
 
 ### `RunCalculate`
 
 __static__
 
 ```csharp
-static void RunCalculate(XfaNode root, XfaScriptHost host)
+static void RunCalculate(XfaNode root, XfaScriptHost host, ICollection<string>? diagnostics = null)
 ```
 
 Runs all `calculate` scripts across the tree, in document order.
@@ -39,13 +70,14 @@ Runs all `calculate` scripts across the tree, in document order.
 
 - `root` — The template root.
 - `host` — The scripting host bound to the same root. <exception cref="ArgumentNullException">A required argument is null.</exception>
+- `diagnostics` — Optional sink that receives a message for each script skipped because it failed or exhausted the budget; null keeps the skips silent.
 
 ### `RunValidate`
 
 __static__
 
 ```csharp
-static XfaValidationResult RunValidate(XfaNode root, XfaScriptHost host)
+static XfaValidationResult RunValidate(XfaNode root, XfaScriptHost host, ICollection<string>? diagnostics = null)
 ```
 
 Runs all `validate` scripts across the tree. A script whose result coerces to false marks its owning node as a validation failure.
@@ -54,6 +86,7 @@ Runs all `validate` scripts across the tree. A script whose result coerces to fa
 
 - `root` — The template root.
 - `host` — The scripting host bound to the same root.
+- `diagnostics` — Optional sink that receives a message for each validate script skipped because it failed or exhausted the budget; null keeps the skips silent.
 
 **Returns:** The validation result. <exception cref="ArgumentNullException">A required argument is null.</exception>
 

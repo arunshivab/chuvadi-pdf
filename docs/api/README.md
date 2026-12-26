@@ -78,14 +78,40 @@ python tools/gen_api_docs.py
 | [TrueTypeFontEmbedder](Authoring/TrueTypeFontEmbedder.md) | class | Builds the PDF object graph that embeds a TrueType (`glyf`) font as a composite Type0 font with Identity-H encoding, so authored content can draw text in a custom font. |
 | [VerticalAlignment](Authoring/VerticalAlignment.md) | enum | Vertical alignment within a table cell. |
 
-## Chuvadi.Pdf.Color
+## Chuvadi.Pdf.Codecs
 
 | Type | Kind | Description |
 |---|---|---|
-| [ColorConversion](Color/ColorConversion.md) | class | Static color-conversion helpers. |
-| [IccColorSpace](Color/IccColorSpace.md) | enum | The source color space declared by an ICC profile. |
-| [IccException](Color/IccException.md) | class | Thrown when an ICC profile is malformed or unsupported. |
-| [IccProfile](Color/IccProfile.md) | class | Parsed ICC color profile. |
+| [BigEndianReader](Codecs/BigEndianReader.md) | class | A forward, bounds-checked big-endian reader over a byte buffer. |
+| [CodingStyleParameters](Codecs/CodingStyleParameters.md) | class | The coding style from a COD (default) or COC (per-component) marker segment (ITU-T T.800 §A.6.1–A.6.2): decomposition levels, code-block geometry, progression, quality layers, the multiple-component transform flag and the wavelet kernel. |
+| [ComponentSize](Codecs/ComponentSize.md) | class | One component's sample descriptor from the SIZ segment. |
+| [DecodedImage](Codecs/DecodedImage.md) | class | The output of the JPEG 2000 decode: one row-major sample plane per component (level-shifted and clamped to the component range), with the image geometry and per-component bit depth and sign. |
+| [Jp2Container](Codecs/Jp2Container.md) | class | Reads the JP2 file-format box structure (ITU-T T.800 Annex I) far enough to detect a JP2 file and extract its contiguous code-stream (`jp2c` box). |
+| [Jpeg2000Codestream](Codecs/Jpeg2000Codestream.md) | class | The parsed structure of a JPEG 2000 codestream main header plus its tile-part index — everything needed to drive the decode, without the pixel stages (entropy, wavelet, colour) which follow in later checkpoints. |
+| [Jpeg2000CodestreamParser](Codecs/Jpeg2000CodestreamParser.md) | class | Parses a JPEG 2000 Part 1 codestream (or a JP2 file wrapping one) into a `Jpeg2000Codestream`: the SIZ/COD/QCD main header and the tile-part index. |
+| [Jpeg2000Decoder](Codecs/Jpeg2000Decoder.md) | class | Decodes a JPEG 2000 Part-1 codestream (or JP2 file) to component sample planes (ITU-T T.800). |
+| [Jpeg2000Exception](Codecs/Jpeg2000Exception.md) | class | Thrown when a JPEG 2000 codestream is malformed, uses an unsupported feature, or exceeds a `Jpeg2000Limits` bound (a decompression-bomb guard). |
+| [Jpeg2000Limits](Codecs/Jpeg2000Limits.md) | class | Bounds applied while parsing an untrusted JPEG 2000 codestream, so a tiny header cannot force a huge allocation (a decompression bomb). |
+| [MarkerCode](Codecs/MarkerCode.md) | class | JPEG 2000 codestream marker codes (the two-byte values beginning `0xFF`), ITU-T T.800 Annex A. |
+| [MqContext](Codecs/MqContext.md) | struct | One adaptive context state of the MQ arithmetic coder: the current index into the probability-estimation state machine and the sense of the more-probable symbol. |
+| [MqDecoder](Codecs/MqDecoder.md) | class | The MQ arithmetic decoder (ITU-T T.800 Annex C), the entropy engine EBCOT Tier-1 drives. |
+| [ProgressionChange](Codecs/ProgressionChange.md) | class | One progression-order change from a POC marker segment (ITU-T T.800 §A.6.6): the resolution / component / layer sub-range and the progression order that governs the packets inside it. |
+| [ProgressionOrder](Codecs/ProgressionOrder.md) | enum | The packet progression order (ITU-T T.800 Table A.16). |
+| [QuantizationParameters](Codecs/QuantizationParameters.md) | class | The quantization from a QCD (default) or QCC (per-component) marker segment (ITU-T T.800 §A.6.4–A.6.5): the style, guard bits, and the raw per-subband step-size words (interpreted at the dequantisation stage in a later checkpoint). |
+| [QuantizationStyle](Codecs/QuantizationStyle.md) | enum | The quantization style (ITU-T T.800 Table A.28, Sqcd low 5 bits). |
+| [SizParameters](Codecs/SizParameters.md) | class | The image and tile geometry from the SIZ marker segment (ITU-T T.800 §A.5.1): the reference-grid size and offset, the tile size and offset, and the per-component bit depth, sign and sub-sampling. |
+| [SubbandOrientation](Codecs/SubbandOrientation.md) | enum | The wavelet subband a code-block belongs to. |
+| [TilePart](Codecs/TilePart.md) | class | One tile-part from an SOT marker segment (ITU-T T.800 §A.4.2): which tile it belongs to, its position in that tile's sequence, and the byte range of its packet data (between SOD and the next SOT/EOC). |
+| [WaveletTransform](Codecs/WaveletTransform.md) | enum | The wavelet transform kernel (ITU-T T.800 Table A.20). |
+
+## Chuvadi.Pdf.ColorManagement
+
+| Type | Kind | Description |
+|---|---|---|
+| [ColorConversion](ColorManagement/ColorConversion.md) | class | Static color-conversion helpers. |
+| [IccColorSpace](ColorManagement/IccColorSpace.md) | enum | The source color space declared by an ICC profile. |
+| [IccException](ColorManagement/IccException.md) | class | Thrown when an ICC profile is malformed or unsupported. |
+| [IccProfile](ColorManagement/IccProfile.md) | class | Parsed ICC color profile. |
 
 ## Chuvadi.Pdf.Content
 
@@ -96,7 +122,9 @@ python tools/gen_api_docs.py
 | [ContentStreamParser](Content/ContentStreamParser.md) | class | Parses a PDF content stream and extracts text fragments with their approximate positions. |
 | [GraphicsState](Content/GraphicsState.md) | class | Represents the graphics and text state at a point in content stream processing. |
 | [Matrix3x3](Content/Matrix3x3.md) | struct | A 3x3 matrix used for 2D affine transformations in PDF user space. |
+| [OutputIntentCmyk](Content/OutputIntentCmyk.md) | class | Builds an ICC CMYK colour space from a document's output-intent profile (`PdfDocument.CmykOutputIntentProfile`), for converting DeviceCMYK through the output profile at render time (3.37.0, #61). |
 | [PdfFunction](Content/PdfFunction.md) | class | A PDF function (PDF 32000-1:2008 §7.10): a mapping from an `InputCount`-dimensional input to an `OutputCount`-dimensional output. |
+| [PdfMeshShading](Content/PdfMeshShading.md) | class | A parsed mesh shading (PDF 32000-1:2008 §8.7.4.5.5–.8, Types 4–7) decoded to triangles for rendering: `Triangles` carry decoded shading-space coordinates and colour components, and `VertexRgb` resolves a vertex to sRGB through the shading's `/Function` and colour space. |
 | [PdfShading](Content/PdfShading.md) | class | An axial (Type 2) or radial (Type 3) shading (PDF 32000-1:2008 §8.7.4.5). |
 | [ResolvedColorSpace](Content/ResolvedColorSpace.md) | class | A resolved PDF colour space that converts its colour components to sRGB. |
 | [TextFragment](Content/TextFragment.md) | class | A piece of text extracted from a PDF content stream, together with its approximate position in user space. |
@@ -241,6 +269,7 @@ python tools/gen_api_docs.py
 | [PdfPageCollection](Documents/PdfPageCollection.md) | class | Provides lazy, random-access to the pages of a PDF document. |
 | [PdfRectangle](Documents/PdfRectangle.md) | struct | An immutable rectangle in PDF user space (points, 1/72 inch). |
 | [PdfViewport](Documents/PdfViewport.md) | class | A viewport (`/VP` entry): a rectangular region of a page with its own name and measurement scale. |
+| [SignedDocumentModificationException](Documents/SignedDocumentModificationException.md) | class | Thrown by `PdfDocument.Save(System.IO.Stream, Chuvadi.Pdf.IO.EncryptionOptions, bool, bool)` when the document carries a digital signature and the caller has not opted in to overwriting it. |
 | [XfaDataField](Documents/XfaDataField.md) | class | A single value drawn from the XFA `datasets` packet's data layer (`&lt;xfa:data&gt;`): the data element's path, its text value, and a best-effort widget geometry the host can use to overlay the value onto the rendered template. |
 | [XfaGeometry](Documents/XfaGeometry.md) | class | Best-effort geometry for an `XfaDataField`, taken from a matching AcroForm widget annotation's `/Rect`. |
 | [XfaKind](Documents/XfaKind.md) | enum | Classifies how a document uses XFA (XML Forms Architecture), so a consumer can tell forms that render from the page content apart from dynamic XFA that needs a dedicated processor and may otherwise appear blank. |
@@ -292,7 +321,10 @@ python tools/gen_api_docs.py
 | [CMapParseResult](Fonts/CMapParseResult.md) | class | The full result of parsing a ToUnicode CMap: the bf-char/bf-range mappings and the declared codespace ranges. |
 | [CMapParser](Fonts/CMapParser.md) | class | Parses a PDF ToUnicode CMap stream and builds a character code to Unicode string mapping. |
 | [CffLoader](Fonts/CffLoader.md) | class | Loads a Compact Font Format (CFF) / Type 1C font program and produces glyph outlines. |
+| [CidRange](Fonts/CidRange.md) | record struct | A `cidrange`/`cidchar` entry of an embedded CMap: character codes `Lo`..`Hi` map to CIDs starting at `StartCid` (so code `c` maps to `StartCid + (c - Lo)`). |
+| [CjkFallbackFonts](Fonts/CjkFallbackFonts.md) | class | Resolves the bundled CJK fallback face for a PDF font's `CIDSystemInfo` ordering (3.37.0, #69). |
 | [CodespaceRange](Fonts/CodespaceRange.md) | record struct | A declared codespace range from a CMap's `begincodespacerange ... endcodespacerange` block. |
+| [FallbackFont](Fonts/FallbackFont.md) | class | A caller-supplied fallback face, consulted for code points the resolved PDF font has no glyph for (3.37.0, #69). |
 | [FontBox](Fonts/FontBox.md) | record struct | A glyph or font bounding box in font design units. |
 | [FontException](Fonts/FontException.md) | class | Thrown when a font dictionary cannot be parsed or a character code cannot be mapped to a Unicode codepoint. |
 | [FontFace](Fonts/FontFace.md) | class | One loaded font face — a TrueType (`glyf`) or CFF-based OpenType font, or one face of a collection (`.ttc`/`.otc`) — with its font-wide metrics and per-glyph measurements, for layout. |
@@ -301,6 +333,7 @@ python tools/gen_api_docs.py
 | [GlyphMetrics](Fonts/GlyphMetrics.md) | class | Typographic metrics for a single glyph, in font units (unscaled). |
 | [GlyphNameToUnicode](Fonts/GlyphNameToUnicode.md) | class | Implements the Adobe Glyph List algorithm for deriving Unicode scalar values from a glyph name. |
 | [GlyphOutline](Fonts/GlyphOutline.md) | class | The outline of a single glyph as a `Path` of contours, together with its `GlyphMetrics`. |
+| [GlyphStep](Fonts/GlyphStep.md) | record struct | One glyph step over a text show operand (3.37.0, D-492 C-1): the number of bytes the code occupies, its advance `Width` in 1000-unit glyph space, and whether it is a single-byte space (code 32) subject to word spacing. |
 | [OpenTypeFontBuilder](Fonts/OpenTypeFontBuilder.md) | class | Wraps a raw CFF font program in an OpenType (OTTO) SFNT envelope with the synthesised tables a browser requires (`CFF `, `cmap`, `head`, `hhea`, `hmtx`, `maxp`, `name`, `OS/2`, `post`), so the font can be embedded in an SVG `@font-face` rule and located by semantic Unicode code point. |
 | [PdfFont](Fonts/PdfFont.md) | class | Represents a PDF font and provides character code to Unicode mapping for text extraction purposes. |
 | [PdfFontEncoding](Fonts/PdfFontEncoding.md) | class | Maps 1-byte character codes (0-255) to Unicode codepoints for simple fonts. |
@@ -345,6 +378,7 @@ python tools/gen_api_docs.py
 |---|---|---|
 | [ArrowEnds](Graphics/ArrowEnds.md) | enum | Which ends of a line carry an arrowhead. |
 | [ArrowGeometry](Graphics/ArrowGeometry.md) | class | Pure arrow geometry: the triangular head polygon at the tip of a line and the shortened shaft that meets the head's base. |
+| [CmykBuffer](Graphics/CmykBuffer.md) | class | A packed 8-bit CMYK + alpha pixel buffer, used as the accumulation layer of a transparency group whose blend colour space is CMYK (PDF 32000-1:2008 §11.4.7). |
 | [ColorF](Graphics/ColorF.md) | struct | An immutable colour value, with support for DeviceGray, DeviceRGB, and DeviceCMYK colour spaces. |
 | [ColorSpace](Graphics/ColorSpace.md) | enum | The colour space of a `ColorF` value. |
 | [FillRule](Graphics/FillRule.md) | enum | Determines how the interior of a path is defined when the path self-intersects or has nested sub-paths. |
@@ -357,6 +391,7 @@ python tools/gen_api_docs.py
 | [PixelBuffer](Graphics/PixelBuffer.md) | class | A packed BGRA (Blue, Green, Red, Alpha) pixel buffer. |
 | [PointF](Graphics/PointF.md) | struct | An immutable point in 2D user space, measured in PDF points (1/72 inch). |
 | [RectangleF](Graphics/RectangleF.md) | struct | An immutable axis-aligned rectangle in PDF user space (points, 1/72 inch). |
+| [ShapeLayer](Graphics/ShapeLayer.md) | class | A packed 8-bit accumulation buffer holding, per pixel, 3 or 4 colour channels plus alpha and shape, used as the layer of a transparency group that needs shape-channel compositing (PDF 32000-1:2008 §11.3.7): a knockout group, or one that paints under `/AIS`. |
 | [SizeF](Graphics/SizeF.md) | struct | An immutable size (width × height) in PDF points (1/72 inch). |
 | [StrokeStyle](Graphics/StrokeStyle.md) | class | Encapsulates all stroke properties: width, cap, join, dash pattern, and miter limit. |
 | [Transform](Graphics/Transform.md) | struct | An immutable 2D affine transformation matrix. |
@@ -384,7 +419,9 @@ python tools/gen_api_docs.py
 | [CmykConverter](Images/CmykConverter.md) | class | Converts `PixelBuffer` BGRA data to packed CMYK 8 bits per channel. |
 | [CmykImage](Images/CmykImage.md) | class | A planar CMYK 8-bit-per-channel image. |
 | [CmykTiffEncoder](Images/CmykTiffEncoder.md) | class | Encodes `CmykImage` objects to a baseline TIFF 6.0 byte stream with CMYK photometric interpretation (5). |
+| [GifDecoder](Images/GifDecoder.md) | class | Decodes a GIF image (87a or 89a) into an `ImageFrame`. |
 | [ImageColorFormat](Images/ImageColorFormat.md) | enum | Specifies the colour format of a decoded image. |
+| [ImageDecodeLimits](Images/ImageDecodeLimits.md) | class | Caller-settable ceilings for the image decoders, enforced <b>before</b> any pixel buffer is allocated so a small, malformed or hostile file cannot demand a huge allocation from its header alone. |
 | [ImageException](Images/ImageException.md) | class | Thrown when an image cannot be decoded or encoded due to an invalid format, unsupported feature, or data corruption. |
 | [ImageFrame](Images/ImageFrame.md) | class | A decoded image frame held in a `PixelBuffer`. |
 | [JpegDecoder](Images/JpegDecoder.md) | class | Decodes baseline sequential (SOF0) and progressive (SOF2) DCT JPEG images into an `ImageFrame`. |
@@ -424,17 +461,18 @@ python tools/gen_api_docs.py
 | [CompressionResult](Operations/CompressionResult.md) | record | Statistics describing what `PdfCompressor.Compress(Chuvadi.Pdf.Documents.PdfDocument, System.IO.Stream, CompressionOptions?)` did. |
 | [CompressionSkipReason](Operations/CompressionSkipReason.md) | enum | Why `PdfCompressor.Compress(Chuvadi.Pdf.Documents.PdfDocument, System.IO.Stream, CompressionOptions?)` declined to rewrite a document. |
 | [DocumentInfo](Operations/DocumentInfo.md) | class | Sets document-information metadata (Title, Author, Subject, Keywords) on an existing document and writes the result. |
+| [EncryptionLockMismatchException](Operations/EncryptionLockMismatchException.md) | class | Thrown when a join operation (`PageOperations.Merge(System.IO.Stream, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Documents.PdfDocument}, MergeOptions, bool)` or `PageOperations.Assemble(System.IO.Stream, System.Collections.Generic.IReadOnlyList{PageSelector}, Chuvadi.Pdf.Encryption.SourceEncryptionLock, bool)`) combines sources whose source encryption differs, so the output cannot be written with a single preserved lock. |
 | [HeaderFooter](Operations/HeaderFooter.md) | class | Adds running headers and/or footers to a document, with three strategies for how the bands interact with existing content (see `PageContentFit`): overlay in the margins, always reserve-and-scale, or scale only when content intrudes. |
 | [HeaderFooterAlignment](Operations/HeaderFooterAlignment.md) | enum | Horizontal alignment of a header/footer segment within its band. |
 | [HeaderFooterBand](Operations/HeaderFooterBand.md) | enum | Which running band a header/footer segment belongs to. |
 | [HeaderFooterOptions](Operations/HeaderFooterOptions.md) | class | Options controlling header/footer content, geometry, and the content-fit strategy. |
-| [HeaderFooterSegment](Operations/HeaderFooterSegment.md) | class | One header/footer segment exactly as `HeaderFooter.Apply` draws it on a page: token-substituted text plus placement in PDF page coordinates (origin bottom-left, points). |
+| [HeaderFooterSegment](Operations/HeaderFooterSegment.md) | class | One header/footer segment exactly as `HeaderFooter.Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, Chuvadi.Pdf.Operations.HeaderFooterOptions)` draws it on a page: token-substituted text plus placement in PDF page coordinates (origin bottom-left, points). |
 | [ImageLevelOptions](Operations/ImageLevelOptions.md) | record | Settings for the image levels (`PdfCompressionLevel.ReducedColor`, `PdfCompressionLevel.BlackAndWhiteWithColor` and `PdfCompressionLevel.BlackAndWhite`), 3.32.0 (D-270). |
 | [Imposition](Operations/Imposition.md) | class | Composes the pages of a source document onto larger sheets: N-up grids and 2-up saddle-stitch booklets. |
 | [ImpositionPlacement](Operations/ImpositionPlacement.md) | class | Where one source page lands on an imposition sheet. |
 | [ImpositionSheet](Operations/ImpositionSheet.md) | class | One output sheet (or booklet sheet side) in an imposition plan. |
-| [MergeFormFields](Operations/MergeFormFields.md) | enum | How `PageOperations.Merge(System.IO.Stream, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Documents.PdfDocument}, MergeOptions)` carries the inputs' form fields (`MergeOptions.FormFields`). |
-| [MergeOptions](Operations/MergeOptions.md) | class | Options for `PageOperations.Merge(System.IO.Stream, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Documents.PdfDocument}, MergeOptions)`. |
+| [MergeFormFields](Operations/MergeFormFields.md) | enum | How `PageOperations.Merge(System.IO.Stream, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Documents.PdfDocument}, MergeOptions, bool)` carries the inputs' form fields (`MergeOptions.FormFields`). |
+| [MergeOptions](Operations/MergeOptions.md) | class | Options for `PageOperations.Merge(System.IO.Stream, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Documents.PdfDocument}, MergeOptions, bool)`. |
 | [NUpOptions](Operations/NUpOptions.md) | class | Options for `Imposition.NUp(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, NUpOptions)`: how many source pages to place per sheet, the sheet size, and the spacing around and between cells. |
 | [NUpOrder](Operations/NUpOrder.md) | enum | The order in which source pages fill the cells of an N-up sheet. |
 | [OperationsException](Operations/OperationsException.md) | class | Thrown when a PDF page operation (merge, split, delete, rotate, reorder) cannot be completed due to an invalid argument or document structure. |
@@ -447,7 +485,7 @@ python tools/gen_api_docs.py
 | [PageCropper](Operations/PageCropper.md) | class | Crops pages to a rectangle by setting their `/MediaBox` and `/CropBox` to the crop rectangle and wrapping the existing content in a hard clip (`q &lt;rect&gt; re W n &#8230; Q`) so nothing outside the rectangle is painted. |
 | [PageOperations](Operations/PageOperations.md) | class | Provides static methods for high-level PDF page operations: merge, split, delete, rotate, and reorder. |
 | [PageOverlay](Operations/PageOverlay.md) | class | Recolours existing pages by drawing a solid background fill behind the page content and/or rendering the existing content at reduced opacity. |
-| [PageSelector](Operations/PageSelector.md) | struct | Identifies a single source page for `PageOperations.Assemble(System.IO.Stream, System.Collections.Generic.IReadOnlyList{PageSelector})`: a source document paired with a zero-based page index. |
+| [PageSelector](Operations/PageSelector.md) | struct | Identifies a single source page for `PageOperations.Assemble(System.IO.Stream, System.Collections.Generic.IReadOnlyList{PageSelector}, Chuvadi.Pdf.Encryption.SourceEncryptionLock, bool)`: a source document paired with a zero-based page index. |
 | [PageStamper](Operations/PageStamper.md) | class | Stamps a source page onto one or more existing pages of a target document under an affine transform, preserving the rest of the document. |
 | [PdfCompressionLevel](Operations/PdfCompressionLevel.md) | enum | A named compression level, lightest first (3.32.0). |
 | [PdfCompressor](Operations/PdfCompressor.Operations.md) | class | Rewrites a PDF document to a smaller equivalent. |
@@ -463,10 +501,10 @@ python tools/gen_api_docs.py
 | [StampNumbering](Operations/StampNumbering.md) | class | Describes a running numbering sequence for the `{number}` stamp token: a free prefix and suffix, a start value, an optional zero-pad width, a `NumberingFormat` style, and first-page handling. |
 | [StampPipeline](Operations/StampPipeline.md) | class | Accumulates several overlay operations — text stamps, page numbers, text watermarks, headers and footers — plus an optional outline, and applies them all in a single write. |
 | [StampPlacement](Operations/StampPlacement.md) | enum | Whether a stamp is drawn over or under the existing page content. |
-| [StampRequest](Operations/StampRequest.md) | class | One stamp for `PageStamper.PlaceMany`: a source page drawn onto a target page under an affine transform, over or under the existing content, at a constant opacity. |
+| [StampRequest](Operations/StampRequest.md) | class | One stamp for `PageStamper.PlaceMany(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Operations.StampRequest})`: a source page drawn onto a target page under an affine transform, over or under the existing content, at a constant opacity. |
 | [StampTokens](Operations/StampTokens.md) | class | Resolves stamp templates against a `StampContext`. |
 | [StandardFontEmbedOptions](Operations/StandardFontEmbedOptions.md) | class | Options for `StandardFontEmbedder`. |
-| [StandardFontEmbedResult](Operations/StandardFontEmbedResult.md) | class | What `StandardFontEmbedder.Embed` did. |
+| [StandardFontEmbedResult](Operations/StandardFontEmbedResult.md) | class | What `StandardFontEmbedder.Embed(Chuvadi.Pdf.Documents.PdfDocument, System.IO.Stream, Chuvadi.Pdf.Operations.StandardFontEmbedOptions)` did. |
 | [StandardFontEmbedder](Operations/StandardFontEmbedder.md) | class | Embeds the standard 14 text fonts (Helvetica, Times, Courier) that a document names but does not embed, as subsetted Liberation fonts with the same metrics, so the document looks the same in every viewer (3.33.0). |
 | [TextStamper](Operations/TextStamper.md) | class | Draws a single line of text at one of twelve anchor positions on selected pages, with template-token substitution (page numbers in several styles, file name/path, caller-supplied date/time, literal text). |
 
@@ -483,6 +521,7 @@ python tools/gen_api_docs.py
 
 | Type | Kind | Description |
 |---|---|---|
+| [LinearizedWriteNotSupportedException](Primitives/LinearizedWriteNotSupportedException.md) | class | Thrown when linearized output is requested but cannot yet be produced conformantly, so the writer refuses rather than emit a file that strict readers reject. |
 | [PdfArray](Primitives/PdfArray.md) | class | Represents a PDF array object — an ordered sequence of primitives. |
 | [PdfBoolean](Primitives/PdfBoolean.md) | class | Represents a PDF boolean value (`true` or `false`). |
 | [PdfCorruptionException](Primitives/PdfCorruptionException.md) | class | Thrown when a PDF parses cleanly at the byte level but is semantically inconsistent: cyclic `/Kids` page tree references, missing required catalog entries, unresolvable indirect references, pages claiming a count that does not match their actual children, and other structural integrity failures. |
@@ -512,6 +551,7 @@ python tools/gen_api_docs.py
 | [PdfWarning](Primitives/PdfWarning.md) | class | Reports a fallback taken while working on a document: something in the file could not be used, and Chuvadi carried on without it instead of failing. |
 | [PdfWarningKind](Primitives/PdfWarningKind.md) | enum | What a `PdfWarning` reports. |
 | [PdfWorkScope](Primitives/PdfWorkScope.md) | class | An ambient cancellation token and set of `PdfLimits` for the Chuvadi work done on the current asynchronous flow until it is disposed. |
+| [TextReadingOrientation](Primitives/TextReadingOrientation.md) | struct | The dominant reading orientation of a page's text, derived from the direction its glyphs advance in page space. |
 
 ## Chuvadi.Pdf.Reader
 
@@ -572,8 +612,10 @@ python tools/gen_api_docs.py
 | [FontStyle](Rendering/FontStyle.md) | record struct | Resolved presentation style for a text run — family, weight, and slant — derived from a font's base name and FontDescriptor. |
 | [FontStyleClassifier](Rendering/FontStyleClassifier.md) | class | Derives a `FontStyle` from a font's base name and, when available, its FontDescriptor `/Flags`, `/ItalicAngle`, and `/StemV`. |
 | [FontUse](Rendering/FontUse.md) | record | A font that is not embedded, and where it is used. |
+| [FunctionShadeOp](Rendering/FunctionShadeOp.md) | class | Paints a Type 1 (function-based) shading (PDF 32000-1:2008 §8.7.4.5.3) across the active clip region. |
 | [GlyphPosition](Rendering/GlyphPosition.md) | record struct | The position of a single glyph in a `TextRun`. |
 | [GradientStop](Rendering/GradientStop.md) | struct | A single sampled gradient stop: an offset in [0, 1] and its colour. |
+| [GroupBlendSpace](Rendering/GroupBlendSpace.md) | enum | The colour space a transparency group's objects are blended and composited in (PDF 32000-1:2008 §11.4.7, the group's `/CS` entry). |
 | [HintingMode](Rendering/HintingMode.md) | enum | Controls how strongly the TrueType bytecode hinting interpreter adjusts glyph outlines before rasterization. |
 | [ImageDecoding](Rendering/ImageDecoding.md) | class | Decodes a display-list `ImageOp` into the pixels the raster route paints for it, through the same decoder the raster renderer uses, so the two outputs stay identical. |
 | [ImageFormat](Rendering/ImageFormat.md) | enum | Raster format of image pixel data. |
@@ -582,6 +624,8 @@ python tools/gen_api_docs.py
 | [LineCap](Rendering/LineCap.md) | enum | Line cap style (PDF §8.4.3.3). |
 | [LineJoin](Rendering/LineJoin.md) | enum | Line join style (PDF §8.4.3.4). |
 | [LineSegmentExtraction](Rendering/LineSegmentExtraction.md) | class | Extension accessor that presents a page's path content as a flat list of `LineSegment`s, flattening cubic curves to polylines. |
+| [MeshShadeOp](Rendering/MeshShadeOp.md) | class | Paints a Gouraud-shaded triangle mesh shading (PDF 32000-1:2008 §8.7.4.5.5–.6, Types 4 and 5) across the active clip region. |
+| [MeshTriangle](Rendering/MeshTriangle.md) | struct | One triangle of a tessellated mesh shading (types 4 to 7), in page space, with a single flat colour (the vertex-averaged RGB). |
 | [NestedDisplayListOp](Rendering/NestedDisplayListOp.md) | class | Paints another `PageDisplayList` with a composing transform. |
 | [OpTransparency](Rendering/OpTransparency.md) | record | An op's own transparency inside its innermost group (3.31): the values the group's content set, starting from the defaults at the group's start (PDF 32000-1:2008 §11.6.6). |
 | [OpacityOp](Rendering/OpacityOp.md) | class | Pushes or pops an opacity group. |

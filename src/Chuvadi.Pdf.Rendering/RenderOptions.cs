@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using Chuvadi.Pdf.Content;
 using Chuvadi.Pdf.Documents;
 using Chuvadi.Pdf.Graphics;
 
@@ -196,6 +197,15 @@ public sealed class RenderOptions
     public bool ApplyPageRotation { get; init; }
 
     /// <summary>
+    /// Gets or initialises whether the page's content streams are joined
+    /// viewer-style — without the PDF §7.8.2 whitespace separator — so a string
+    /// literal mistakenly split across two streams joins without a gap, matching
+    /// Poppler. Default: false (spec-correct; the separator is inserted and the
+    /// stream bytes are never altered) (3.37.0, backlog #73).
+    /// </summary>
+    public bool ViewerStyleStreamJoin { get; init; }
+
+    /// <summary>
     /// Gets or initialises whether optional content (layers) is ignored, so
     /// every layer draws whatever its state. Default: false — layers hidden in
     /// the document's default configuration are not drawn, as in Acrobat.
@@ -236,6 +246,27 @@ public sealed class RenderOptions
     /// <c>PdfPage.Width</c>, <c>Height</c> or <c>MediaBox</c>.
     /// </remarks>
     public PdfDisplayBox DisplayBox { get; init; }
+
+    /// <summary>
+    /// The CMYK output-intent colour space to convert <b>DeviceCMYK</b> vector
+    /// fills, strokes and glyphs through, instead of the naive subtractive math
+    /// (3.37.0, #61). ICCBased /N 4 fills always use their own embedded profile
+    /// regardless of this; this governs plain DeviceCMYK. Null (the default) keeps
+    /// DeviceCMYK on the naive path. The library's document-level render helpers set
+    /// this from the document's <c>/OutputIntents</c> when the caller left it null;
+    /// an explicit value here always wins.
+    /// </summary>
+    public ResolvedColorSpace? CmykOutputIntent { get; init; }
+
+    /// <summary>
+    /// A caller-supplied fallback face for code points the resolved PDF font has no
+    /// glyph for — chiefly non-embedded CJK text relying on a predefined CMap, which
+    /// the library has no bundled glyph source for (3.37.0, #69). Opt-in: null (the
+    /// default) keeps today's behaviour (such text draws nothing). The library
+    /// bundles no CJK face itself; the caller supplies one via
+    /// <see cref="Chuvadi.Pdf.Fonts.Rendering.FallbackFont"/>.
+    /// </summary>
+    public Chuvadi.Pdf.Fonts.Rendering.FallbackFont? CjkFallbackFont { get; init; }
 
     // The layer visibility these options select for a page. 3.34.0 (#43):
     // with AnnotationMode.Print, the layers' print state (/Usage /Print).

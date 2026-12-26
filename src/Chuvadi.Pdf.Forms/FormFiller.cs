@@ -33,6 +33,10 @@ namespace Chuvadi.Pdf.Forms;
 /// </remarks>
 public static class FormFiller
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static FormFillResult Fill(Stream output, PdfDocument document, IReadOnlyDictionary<string, IReadOnlyList<string>> values, FormFillOptions options) => Fill(output, document, values, options, false);
+
     /// <summary>
     /// Fills the given field values and writes the resulting PDF to
     /// <paramref name="output"/>.
@@ -123,7 +127,7 @@ public static class FormFiller
             entries.Add(new KeyValuePair<string, IReadOnlyList<string>>(kv.Key, new[] { kv.Value }));
         }
 
-        FillCore(output, document, entries, options);
+        FillCore(output, document, entries, options, allowSignatureInvalidation: false);
     }
 
     /// <summary>
@@ -152,11 +156,13 @@ public static class FormFiller
     /// A value is refused; <see cref="FormException.Reason"/> says why. Nothing
     /// is written.
     /// </exception>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
     public static FormFillResult Fill(
         Stream output,
         PdfDocument document,
         IReadOnlyDictionary<string, IReadOnlyList<string>> values,
-        FormFillOptions options)
+        FormFillOptions options,
+        bool allowSignatureInvalidation = false)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(values);
@@ -179,14 +185,15 @@ public static class FormFiller
             entries.Add(kv);
         }
 
-        return FillCore(output, document, entries, options);
+        return FillCore(output, document, entries, options, allowSignatureInvalidation);
     }
 
     private static FormFillResult FillCore(
         Stream output,
         PdfDocument document,
         List<KeyValuePair<string, IReadOnlyList<string>>> values,
-        FormFillOptions options)
+        FormFillOptions options,
+        bool allowSignatureInvalidation)
     {
         return PdfWriteGuard.Run(document, "filled", () =>
         {
@@ -348,13 +355,13 @@ public static class FormFiller
                 }
             }
 
-            PdfWriter.Write(output, allObjects, trailer, options.Encryption);
+            PdfWriter.Write(output, allObjects, trailer, options.Encryption, preserveEncryption: options.PreserveEncryption);
             return new FormFillResult
             {
                 FilledFields = filled,
                 UnknownFields = options.UnknownFields == FormUnknownFields.Report ? unknown : Array.Empty<string>(),
             };
-        });
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // FormFillOptions.Validate (3.34.0, D-362): a choice value must be one of

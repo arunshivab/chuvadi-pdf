@@ -33,6 +33,9 @@
     <ProjectReference Include="..\Chuvadi.Pdf.Documents\Chuvadi.Pdf.Documents.csproj" />
     <ProjectReference Include="..\Chuvadi.Pdf.Filters\Chuvadi.Pdf.Filters.csproj" />
     <ProjectReference Include="..\Chuvadi.Pdf.Fonts\Chuvadi.Pdf.Fonts.csproj" />
+    <!-- 3.37.0 (D-445/D-448): ICCBased colour resolves through the ICC transform
+         engine (Chuvadi.Pdf.ColorManagement namespace; package id Chuvadi.Pdf.Color). -->
+    <ProjectReference Include="..\Chuvadi.Pdf.Color\Chuvadi.Pdf.Color.csproj" />
   </ItemGroup>
 
 </Project>

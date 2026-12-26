@@ -266,27 +266,32 @@ public sealed class JpegDecoderTests
     [Fact]
     public void Decode_MinimalJpeg_DecodesWithoutException()
     {
-        // Minimal valid 1x1 white JPEG (SOI + APP0 + DQT + SOF0 + DHT + SOS + EOI)
-        // This is a real valid JFIF JPEG that represents a 1x1 white pixel.
+        // A real, valid 1x1 baseline JFIF (SOI + APP0 + DQT + SOF0 + DHT + SOS +
+        // EOI), standard Huffman tables. The earlier fixture was malformed (its
+        // SOS named a component the SOF did not declare), which the old
+        // "succeeds OR throws ImageException" shape silently tolerated.
         byte[] minimalJpeg = Convert.FromBase64String(
-            "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8U" +
-            "HRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgN" +
-            "DRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy" +
-            "MjL/wAARCAABAAEDASIAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAABgUEB" +
-            "AQEAQIDAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AlWBRSgA//9k=");
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoH" +
+            "BwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQME" +
+            "BAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU" +
+            "FBQUFBQUFBQUFBQUFBT/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEA" +
+            "AAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIh" +
+            "MUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6" +
+            "Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZ" +
+            "mqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx" +
+            "8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREA" +
+            "AgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAV" +
+            "YnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hp" +
+            "anN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPE" +
+            "xcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD9" +
+            "U6KKKAP/2Q==");
 
-        Action act = () => JpegDecoder.Decode(minimalJpeg);
-        // Should either succeed or throw ImageException (not crash)
-        try
-        {
-            ImageFrame frame = JpegDecoder.Decode(minimalJpeg);
-            frame.Width.Should().BeGreaterThan(0);
-            frame.Height.Should().BeGreaterThan(0);
-        }
-        catch (ImageException)
-        {
-            // Acceptable — minimal test JPEG may not be fully standard
-        }
+        // D-508 §D: assert ONE definite outcome, not "succeeds OR throws" — the
+        // latter passes no matter what the decoder does. A valid 1x1 JPEG must
+        // decode to a 1x1 frame.
+        ImageFrame frame = JpegDecoder.Decode(minimalJpeg);
+        frame.Width.Should().Be(1);
+        frame.Height.Should().Be(1);
     }
 }
 

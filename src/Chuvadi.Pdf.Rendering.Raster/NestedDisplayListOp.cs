@@ -89,4 +89,24 @@ public sealed class NestedDisplayListOp : RenderOp
     /// §11.4.5). Meaningful only when <see cref="Layered"/>. Since 3.35.0.
     /// </summary>
     public bool Isolated { get; init; }
+
+    /// <summary>
+    /// Gets the colour space the group is blended and composited in (its
+    /// <c>/CS</c> entry, PDF 32000-1:2008 §11.4.7). <see cref="GroupBlendSpace.Rgb"/>
+    /// (the default) reproduces the behaviour of every release before 3.37.0;
+    /// <see cref="GroupBlendSpace.Cmyk"/> makes an isolated layered group
+    /// accumulate in CMYK so separable blend modes act per channel. Meaningful
+    /// only when <see cref="Layered"/>. Since 3.37.0 (#68).
+    /// </summary>
+    public GroupBlendSpace BlendSpace { get; init; } = GroupBlendSpace.Rgb;
+
+    /// <summary>
+    /// Gets whether this group needs shape-channel compositing (#68 cp39,
+    /// D-460): true when it is a knockout group or its subtree paints anything
+    /// under <c>/AIS</c>, so shape and opacity must be tracked separately for an
+    /// exact result. False (the default) means every release's ordinary layer
+    /// path applies and output is unchanged. Meaningful only when
+    /// <see cref="Layered"/>. Since 3.37.0.
+    /// </summary>
+    public bool ShapeEngaged { get; init; }
 }

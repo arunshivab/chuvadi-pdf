@@ -5,6 +5,7 @@
 using System;
 using System.IO;
 using System.IO.Compression;
+using Chuvadi.Pdf.Rendering;
 using Chuvadi.Pdf.Rendering.DisplayList;
 
 namespace Chuvadi.Pdf.Svg;
@@ -12,8 +13,53 @@ namespace Chuvadi.Pdf.Svg;
 /// <summary>Builds data: URLs for an <see cref="ImageOp"/>.</summary>
 internal static class ImageEncoder
 {
-    internal static string? BuildDataUrl(ImageOp op)
+    /// <summary>Builds a data: URL for the image, or null when it is not drawn.</summary>
+    internal static string? BuildDataUrl(ImageOp op) => BuildDataUrl(op, out _);
+
+    /// <summary>
+    /// Builds a data: URL for the image, or returns null and sets
+    /// <paramref name="skipReason"/> to why it was not drawn. JPEG, PNG and 8-bpc
+    /// raw images take the fast path below; every other image the raster route
+    /// can draw (bilevel JBIG2/CCITT, 1/2/4/16-bpc, Indexed, <c>/Decode</c>,
+    /// <c>/SMask</c>, <c>/Mask</c>, stencil masks, JPEG 2000) is decoded through
+    /// the raster route's own decoder via <see cref="ImageDecoding"/>, so the SVG
+    /// draws exactly what the raster renderer draws and the sample expansion is
+    /// reused, not written twice.
+    /// </summary>
+    internal static string? BuildDataUrl(ImageOp op, out string? skipReason)
     {
+        skipReason = null;
+        string? fast = FastDataUrl(op);
+        if (fast is not null)
+        {
+            return fast;
+        }
+
+        DecodedImage decoded = ImageDecoding.Decode(op);
+        if (decoded.Pixels is not null)
+        {
+            byte[] png = EncodePng(decoded.Pixels, decoded.Width, decoded.Height, 4);
+            return "data:image/png;base64," + Convert.ToBase64String(png);
+        }
+
+        skipReason = decoded.SkipReason ?? "The image is not representable in SVG.";
+        return null;
+    }
+
+    // The fast path: JPEG (plain/CMYK/soft-masked), PNG and 8-bpc raw images,
+    // encoded directly. Returns null for anything else, which BuildDataUrl then
+    // decodes through the shared raster decoder.
+    private static string? FastDataUrl(ImageOp op)
+    {
+        // H-4 (D-495): a JPEG with a non-default /Decode must not be passed through
+        // (browsers ignore /Decode) nor read by the fast CMYK/soft-mask paths that
+        // do not apply it to gray/RGB. Route it through ImageDecoding, which maps
+        // /Decode onto the decoded samples (and composites any mask).
+        if (op.Format == ImageFormat.Jpeg && HasNonDefaultDecode(op.Decode))
+        {
+            return null;
+        }
+
         if (op.Format == ImageFormat.Jpeg && op.SoftMaskAlpha is not null && op.BitsPerComponent == 8)
         {
             // 3.35.0 (backlog 62): a JPEG with a soft mask is decoded here and
@@ -46,6 +92,16 @@ internal static class ImageEncoder
         if (op.Format == ImageFormat.Png)
         {
             return "data:image/png;base64," + Convert.ToBase64String(op.PixelData);
+        }
+
+        // N-2 (D-495): only genuine 8-bit device samples may be read as raw pixels.
+        // JPEG 2000 (ImageFormat.Jpx), non-device colour spaces, /Decode arrays and
+        // sub-8-bit images are not marked safe; returning null routes them through
+        // ImageDecoding below, which decodes them correctly instead of painting the
+        // codestream (or mis-coloured samples) as pixels.
+        if (!op.RawFastPathSafe)
+        {
+            return null;
         }
 
         // Raw → PNG (CMYK is converted to RGB first).
@@ -97,6 +153,26 @@ internal static class ImageEncoder
 
         byte[] png = EncodePng(rgb, op.Width, op.Height, channels);
         return "data:image/png;base64," + Convert.ToBase64String(png);
+    }
+
+    // H-4 (D-495): true when the /Decode array maps any channel non-identically
+    // (not [0 1 0 1 …]). Null or identity means no mapping.
+    private static bool HasNonDefaultDecode(double[]? decode)
+    {
+        if (decode is null || decode.Length < 2)
+        {
+            return false;
+        }
+
+        for (int i = 0; i + 1 < decode.Length; i += 2)
+        {
+            if (decode[i] != 0.0 || decode[i + 1] != 1.0)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static byte[] CmykToRgb(byte[] cmyk, int width, int height)

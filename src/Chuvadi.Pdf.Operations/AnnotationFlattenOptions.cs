@@ -55,7 +55,7 @@ public sealed class AnnotationFlattenOptions
     /// <para>
     /// <see cref="AnnotationMode.FormFieldsOnly"/> and
     /// <see cref="AnnotationMode.None"/> have no meaning for flattening;
-    /// <see cref="AnnotationFlattener.Flatten(System.IO.Stream, PdfDocument, AnnotationFlattenOptions)"/>
+    /// <see cref="AnnotationFlattener.Flatten(System.IO.Stream, PdfDocument, AnnotationFlattenOptions, Chuvadi.Pdf.Encryption.SourceEncryptionLock, bool)"/>
     /// throws <see cref="System.ArgumentException"/> for them.
     /// </para>
     /// </remarks>

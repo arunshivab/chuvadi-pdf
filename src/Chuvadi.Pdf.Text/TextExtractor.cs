@@ -150,7 +150,7 @@ public sealed class TextExtractor
     // reporting failures outside the documented set as PdfCorruptionException.
     private T Guard<T>(Func<T> work, CancellationToken cancellationToken)
     {
-        using PdfWorkScope scope = PdfWorkScope.Enter(_objects.Limits, cancellationToken);
+        using PdfWorkScope scope = PdfWorkScope.Enter(_objects.Limits, cancellationToken, _objects.OnWarning);
         try
         {
             return work();
@@ -250,6 +250,68 @@ public sealed class TextExtractor
             : OperatorExtractor.Write(fragments, Superscripts);
     }
 
+    // Re-expresses fragments in the page's dominant reading orientation before
+    // layout. The line grouping and column ordering below assume text advances
+    // along +x with lines stacking down the page; content laid out with a
+    // reversed or rotated writing direction — e.g. a page pre-flipped to cancel
+    // its /Rotate, whose glyphs advance along −x with a negative font size —
+    // would otherwise read reversed. The dominant writing direction is read from
+    // how consecutive same-line fragments progress; each fragment is then placed
+    // at its along-line / cross-line keys so the existing +x logic reads it in
+    // order. The standard +x orientation returns the fragments unchanged, so
+    // ordinary pages (and complex but still left-to-right scripts) are
+    // byte-for-byte unaffected. (D-453 / #70.)
+    private static List<TextFragment> OrientForReading(List<TextFragment> fragments)
+    {
+        List<(double Dx, double Dy, double Weight)> samples = new();
+        for (int i = 1; i < fragments.Count; i++)
+        {
+            TextFragment a = fragments[i - 1];
+            TextFragment b = fragments[i];
+            double threshold = Math.Max(Math.Abs(a.FontSize), Math.Abs(b.FontSize)) * 0.5;
+            if (threshold <= 0.0)
+            {
+                continue;
+            }
+
+            if (Math.Abs(b.Y - a.Y) < threshold)
+            {
+                samples.Add((b.X - a.X, b.Y - a.Y, 1.0));
+            }
+        }
+
+        TextReadingOrientation orientation = TextReadingOrientation.FromAdvances(samples);
+        if (orientation.IsStandard)
+        {
+            return fragments;
+        }
+
+        List<TextFragment> oriented = new(fragments.Count);
+        foreach (TextFragment f in fragments)
+        {
+            // Along-line key becomes X (ascending = reading order within a line),
+            // negated cross-line key becomes Y (higher = earlier line, as the
+            // grouping expects). For the standard orientation this is the
+            // identity, which is why ordinary pages are untouched above.
+            TextFragment moved = new TextFragment(
+                f.Text,
+                orientation.AlongKey(f.X, f.Y),
+                -orientation.LineKey(f.X, f.Y),
+                Math.Abs(f.FontSize),
+                f.Width,
+                0.0)
+            {
+                BaselineShift = f.BaselineShift,
+                BaselineShiftAmount = f.BaselineShiftAmount,
+                IsActualText = f.IsActualText,
+                MarkedContentId = f.MarkedContentId,
+            };
+            oriented.Add(moved);
+        }
+
+        return oriented;
+    }
+
     // Layout-aware text in the requested order: the structure tree first when
     // asked for, then columns, then rows (3.29).
     private string LayoutText(PdfPage page, List<TextFragment> classified, PageLayout layout)
@@ -258,6 +320,8 @@ public sealed class TextExtractor
         {
             return string.Empty;
         }
+
+        classified = OrientForReading(classified);
 
         LayoutExtractor extractor = new LayoutExtractor { Superscripts = Superscripts };
         if (layout.Source == ReadingOrderSource.Tagged)

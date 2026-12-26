@@ -19,6 +19,16 @@ For each fully-qualified field name in `values`, locates the field's indirect ob
 __static__
 
 ```csharp
+static FormFillResult Fill(Stream output, PdfDocument document, IReadOnlyDictionary<string, IReadOnlyList<string>> values, FormFillOptions options) => Fill(output, document, values, options, false)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `Fill`
+
+__static__
+
+```csharp
 static void Fill(Stream output, PdfDocument document, IReadOnlyDictionary<string, string> values)
 ```
 
@@ -54,7 +64,7 @@ Fills the given field values and writes the resulting PDF to `output`, with opti
 __static__
 
 ```csharp
-static FormFillResult Fill(Stream output, PdfDocument document, IReadOnlyDictionary<string, IReadOnlyList<string>> values, FormFillOptions options)
+static FormFillResult Fill(Stream output, PdfDocument document, IReadOnlyDictionary<string, IReadOnlyList<string>> values, FormFillOptions options, bool allowSignatureInvalidation = false)
 ```
 
 Fills the given field values, several per field where the field takes them, writes the resulting PDF to `output` and reports what was done (3.34.0).
@@ -65,6 +75,7 @@ Fills the given field values, several per field where the field takes them, writ
 - `document` — The source document.
 - `values` — Map of fully-qualified field name → values. A multi-select list box takes any number of its options' export values: `/V` is written as one string for one value and as an array for more, and `/I` lists the indices of the options chosen. Every other field takes one value, as for `Fill(Stream, PdfDocument, IReadOnlyDictionary{string, string})`. An empty list, like an empty string, clears a text or choice field and turns a button off.
 - `options` — Fill options; see `FormFillOptions`.
+- `allowSignatureInvalidation` — When `false` (the default) and the source carries a digital signature, the write is refused with a `SignedDocumentModificationException`, because rewriting the file invalidates the signature; pass `true` to rewrite anyway, reporting the voided signature through `OnWarning` (3.37.0, D-530).
 
 **Returns:** The fields written and, with `FormUnknownFields.Report`, the names that matched no field. <exception cref="FormException"> A value is refused; `FormException.Reason` says why. Nothing is written. </exception>
 

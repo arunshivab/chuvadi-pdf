@@ -23,7 +23,17 @@ Each `PageCrop` chooses its mode. `PageCropMode.ClipOnly` (the default) is a los
 __static__
 
 ```csharp
-static void Crop(Stream output, PdfDocument document, IReadOnlyList<PageCrop> crops)
+static void Crop(Stream output, PdfDocument document, IReadOnlyList<PageCrop> crops) => Crop(output, document, crops, null, false)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `Crop`
+
+__static__
+
+```csharp
+static void Crop(Stream output, PdfDocument document, IReadOnlyList<PageCrop> crops, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false)
 ```
 
 Crops the requested pages of `document` and writes the result to `output`.
@@ -32,7 +42,9 @@ Crops the requested pages of `document` and writes the result to `output`.
 
 - `output` — The stream the cropped document is written to.
 - `document` — The source document.
-- `crops` — The pages to crop and the rectangle each is confined to. <exception cref="ArgumentNullException">Thrown when any argument is null.</exception>
+- `crops` — The pages to crop and the rectangle each is confined to.
+- `preserveEncryption` — A lock captured from an encrypted source (`PdfDocument.CaptureEncryptionLock`) to keep its encryption on the output (3.37.0, D-421); null writes the output unencrypted, as before. <exception cref="ArgumentNullException">Thrown when any argument is null.</exception>
+- `allowSignatureInvalidation` — When `false` (the default) and the source carries a digital signature, the write is refused with a `SignedDocumentModificationException`, because rewriting the file invalidates the signature; pass `true` to rewrite anyway, reporting the voided signature through `OnWarning` (3.37.0, D-530).
 
 ---
 

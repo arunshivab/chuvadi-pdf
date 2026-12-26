@@ -252,6 +252,27 @@ public sealed class XfaScriptingTests
     }
 
     [Fact]
+    public void Runner_ReportsSkippedScriptToDiagnostics_XFA04()
+    {
+        // 3.37.0 (D-434, Tier 0 / XFA-04): a script that fails (or is stopped by
+        // the budget) still fails soft, but a caller that passes a diagnostics
+        // sink is now told which scripts were skipped instead of the skip being
+        // silent.
+        XfaSubform root = new XfaSubform { Name = "form1" };
+        XfaField bad = new XfaField { Name = "Bad" };
+        root.AddChild(bad);
+        bad.AddScript(new XfaScript(
+            XfaScriptLanguage.JavaScript, XfaScriptEvent.Initialize, "this.rawValue = /abc/.test('x');"));
+
+        XfaScriptHost host = new XfaScriptHost(root);
+        List<string> diagnostics = new List<string>();
+
+        XfaScriptRunner.RunInitialize(root, host, diagnostics);
+
+        diagnostics.Should().ContainSingle().Which.Should().Contain("Initialize").And.Contain("skipped");
+    }
+
+    [Fact]
     public void Engine_ThrowsScriptExceptionOnUnsupportedConstruct()
     {
         XfaSubform root = BuildTree(("Out", null));

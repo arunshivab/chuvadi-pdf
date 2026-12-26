@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Graphics;
 
 namespace Chuvadi.Pdf.Operations;
@@ -21,6 +22,10 @@ namespace Chuvadi.Pdf.Operations;
 /// </summary>
 public static class PageOverlay
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Apply(Stream output, PdfDocument document, IEnumerable<int>? pageIndices, ColorF? background, float contentOpacity) => Apply(output, document, pageIndices, background, contentOpacity, null, false);
+
     /// <summary>
     /// Writes <paramref name="document"/> to <paramref name="output"/> with the
     /// requested pages recoloured.
@@ -36,18 +41,26 @@ public static class PageOverlay
     /// <param name="contentOpacity">
     /// Opacity of the existing content, 0 (fully transparent) to 1 (unchanged).
     /// </param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// </param>
     /// <exception cref="ArgumentNullException">
     /// Thrown when <paramref name="output"/> or <paramref name="document"/> is null.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// Thrown when <paramref name="contentOpacity"/> is outside [0, 1].
     /// </exception>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
     public static void Apply(
         Stream output,
         PdfDocument document,
         IEnumerable<int>? pageIndices,
         ColorF? background,
-        float contentOpacity)
+        float contentOpacity,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "stamped", () =>
         {
@@ -74,8 +87,8 @@ public static class PageOverlay
                 editor.Recolor(pageIndex, background, contentOpacity);
             }
 
-            editor.Write(output);
-        });
+            editor.Write(output, preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     private static HashSet<int> ResolveTargets(IEnumerable<int>? pageIndices, int pageCount)

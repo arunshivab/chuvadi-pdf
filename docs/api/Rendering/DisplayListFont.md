@@ -110,6 +110,22 @@ string? Substitute
 
 For a font the PDF does not embed: the standard 14 font the raster renderer draws it with (chosen from the name, flags, `/FontWeight` and `/ItalicAngle`); null for an embedded font or a Type 3 font. Indic text in such a font is drawn by the raster renderer with the LiPi Sans face of its script from Chuvadi.Fonts, Bold when this name is bold.
 
+### `IsVertical`
+
+```csharp
+bool IsVertical => GetPdfFont()?.IsVertical ?? false
+```
+
+True when the font's writing mode is vertical (/WMode 1), as the authoritative `Chuvadi.Pdf.Fonts.PdfFont` resolves it from the embedded CMap body and the dictionary. Consumers that lay out or locate glyphs (the vertical display-list path, the redaction verifier) read this rather than re-deriving the mode.
+
+### `IsVerticalIndeterminate`
+
+```csharp
+bool IsVerticalIndeterminate
+```
+
+True when the font is a composite (Type0) whose writing mode is INDETERMINATE: its embedded CMap body carries no /WMode while the font or encoding dictionary names one (or they disagree), so viewers may lay it out either way. The redactor fails closed on such a font (it tests both a horizontal band and a vertical column); the verifier mirrors that rule through this flag (D-508 F-2).
+
 ### `UnitsPerEm`
 
 ```csharp

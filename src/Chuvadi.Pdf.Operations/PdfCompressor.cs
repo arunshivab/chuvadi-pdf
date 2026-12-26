@@ -362,7 +362,7 @@ public static partial class PdfCompressor
 
             CompressionResult result = Compress(document, output, OptionsFor(level, baseOptions));
             return result with { Level = level };
-        });
+        }, checkSignatures: false);
     }
 
     // The image levels' default resolution, and the first rung of each in
@@ -657,7 +657,7 @@ public static partial class PdfCompressor
                 PercentReduced = percentReduced,
                 KeptOriginal = keptOriginal,
             };
-        });
+        }, checkSignatures: false);
     }
 
     private static readonly PdfName[] RootKeys =
@@ -671,9 +671,21 @@ public static partial class PdfCompressor
     private static CompressionSkipReason EvaluateGuard(
         PdfDocument document, CompressionOptions options)
     {
-        if (!options.AllowSignedRewrite && IsSigned(document))
+        // D-530: use the shared fail-closed detector (PdfDocument.IsSigned) rather
+        // than the AcroForm /SigFlags bit, which missed /Perms-only, page-reachable
+        // and no-SigFlags signatures. The compressor skips a signed document by
+        // default (writing nothing, so a batch carries on); when the caller opts in
+        // with AllowSignedRewrite, it rewrites and reports the voided signature.
+        if (document.IsSigned)
         {
-            return CompressionSkipReason.Signed;
+            if (!options.AllowSignedRewrite)
+            {
+                return CompressionSkipReason.Signed;
+            }
+
+            document.OnWarning?.Invoke(new PdfWarning(
+                PdfWarningKind.SignaturesInvalidated, null, "compressed",
+                "The document carried a digital signature; compression rewrote the file and invalidated it."));
         }
 
         if (!options.AllowEncryptedRewrite && !options.PreserveEncryption && document.Encryption is not null)
@@ -682,35 +694,6 @@ public static partial class PdfCompressor
         }
 
         return CompressionSkipReason.None;
-    }
-
-    /// <summary>
-    /// Detects whether the document carries digital signatures by inspecting the
-    /// AcroForm /SigFlags SignaturesExist bit (PDF 32000-1:2008 §12.7.2, Table
-    /// 219). The low-level catalog walk avoids a dependency on the signatures
-    /// module.
-    /// </summary>
-    private static bool IsSigned(PdfDocument document)
-    {
-        if (!document.Trailer.TryGetValue(PdfName.Root, out PdfPrimitive? rootValue) ||
-            document.Objects.Resolve(rootValue) is not PdfDictionary catalog)
-        {
-            return false;
-        }
-
-        if (!catalog.TryGetValue(PdfName.Intern("AcroForm"), out PdfPrimitive? acroValue) ||
-            document.Objects.Resolve(acroValue) is not PdfDictionary acroForm)
-        {
-            return false;
-        }
-
-        if (!acroForm.TryGetValue(PdfName.Intern("SigFlags"), out PdfPrimitive? flagsValue) ||
-            document.Objects.Resolve(flagsValue) is not PdfInteger flags)
-        {
-            return false;
-        }
-
-        return (flags.Value & 1) != 0;
     }
 
     // ── Reachability ──────────────────────────────────────────────────────
@@ -1612,6 +1595,14 @@ public static partial class PdfCompressor
             ReadBool(dict, resolver, "ImageMask") ||
             dict.ContainsKey(PdfName.Intern("SMask")) ||
             ReadInt(dict, resolver, "BitsPerComponent") != 8)
+        {
+            return null;
+        }
+
+        // H-12 (D-490): an image with a /Decode array is left as it is. The
+        // recompression paths decode samples without applying /Decode and the
+        // re-encoded image drops it, which inverted or corrupted the result.
+        if (dict.ContainsKey(PdfName.Intern("Decode")))
         {
             return null;
         }

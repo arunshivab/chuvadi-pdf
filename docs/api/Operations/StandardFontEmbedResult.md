@@ -2,7 +2,7 @@
 
 **Class** in `Chuvadi.Pdf.Operations` (Operations)
 
-What `StandardFontEmbedder.Embed` did.
+What `StandardFontEmbedder.Embed(Chuvadi.Pdf.Documents.PdfDocument, System.IO.Stream, Chuvadi.Pdf.Operations.StandardFontEmbedOptions)` did.
 
 ```csharp
 public sealed class StandardFontEmbedResult

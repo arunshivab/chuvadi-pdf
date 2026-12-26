@@ -4,7 +4,7 @@
 
 using System;
 
-namespace Chuvadi.Pdf.Color;
+namespace Chuvadi.Pdf.ColorManagement;
 
 /// <summary>
 /// Static color-conversion helpers. Default path uses the pure-math

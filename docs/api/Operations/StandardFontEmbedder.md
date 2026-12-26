@@ -19,7 +19,17 @@ The fonts are found in the resources of the pages, of the forms they use, of ann
 __static__
 
 ```csharp
-static StandardFontEmbedResult Embed(PdfDocument document, Stream output, StandardFontEmbedOptions? options = null)
+static StandardFontEmbedResult Embed(PdfDocument document, Stream output, StandardFontEmbedOptions? options) => Embed(document, output, options, false)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `Embed`
+
+__static__
+
+```csharp
+static StandardFontEmbedResult Embed(PdfDocument document, Stream output, StandardFontEmbedOptions? options = null, bool allowSignatureInvalidation = false)
 ```
 
 Writes a copy of `document` to `output` in which the non-embedded standard fonts are embedded.
@@ -29,6 +39,7 @@ Writes a copy of `document` to `output` in which the non-embedded standard fonts
 - `document` — The document. It is not changed.
 - `output` — The stream to write the new PDF to.
 - `options` — The options; null for the defaults.
+- `allowSignatureInvalidation` — When `false` (the default) and the source carries a digital signature, the write is refused with a `SignedDocumentModificationException`, because rewriting the file invalidates the signature; pass `true` to rewrite anyway, reporting the voided signature through `OnWarning` (3.37.0, D-530).
 
 **Returns:** Which fonts were embedded and which were not. <exception cref="ArgumentNullException">`document` or `output` is null.</exception> <exception cref="OperationsException"> The document is encrypted and `StandardFontEmbedOptions.AllowEncryptedInput` is false. </exception>
 

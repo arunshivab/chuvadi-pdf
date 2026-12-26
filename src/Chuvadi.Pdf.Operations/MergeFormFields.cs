@@ -5,7 +5,7 @@
 namespace Chuvadi.Pdf.Operations;
 
 /// <summary>
-/// How <see cref="PageOperations.Merge(System.IO.Stream, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Documents.PdfDocument}, MergeOptions)"/>
+/// How <see cref="PageOperations.Merge(System.IO.Stream, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Documents.PdfDocument}, MergeOptions, bool)"/>
 /// carries the inputs' form fields (<see cref="MergeOptions.FormFields"/>).
 /// </summary>
 /// <remarks>

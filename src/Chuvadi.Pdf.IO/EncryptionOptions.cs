@@ -167,6 +167,25 @@ public sealed class EncryptionOptions
         };
 
     /// <summary>
+    /// Returns a copy of these options whose <c>/P</c> is exactly
+    /// <paramref name="permissions"/> (3.37.0), with no convenience adjustment —
+    /// unlike <see cref="WithPermissions(PdfPermissions)"/>, which forces the
+    /// print bit on when high-quality print is requested. Use this to author an
+    /// exact permission mask, for example to match a specific source file's
+    /// <c>/P</c>. The caller owns correctness per PDF 32000-1:2008 Table 22
+    /// (bits 1–2 clear, reserved bits set). The algorithm, file key, passwords and
+    /// <see cref="EncryptMetadata"/> are kept; this instance is not changed.
+    /// </summary>
+    /// <param name="permissions">The exact <c>/P</c> value to write.</param>
+    /// <returns>The new options.</returns>
+    public EncryptionOptions WithRawPermissions(int permissions) =>
+        new EncryptionOptions(Algorithm, FileKey, UserPassword, OwnerPassword)
+        {
+            Permissions = permissions,
+            EncryptMetadata = EncryptMetadata,
+        };
+
+    /// <summary>
     /// Returns a copy of these options with <see cref="EncryptMetadata"/> set to
     /// <paramref name="encryptMetadata"/> (3.32.0). False leaves the document's
     /// <c>/Metadata</c> stream readable without a password (written as

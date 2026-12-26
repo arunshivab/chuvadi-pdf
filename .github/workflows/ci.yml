@@ -30,6 +30,47 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      # 3.37.0 (D-911, D-920): on Ubuntu only, the external checkers really run.
+      # qpdf is pinned to 12.4.4 from qpdf's own GitHub release and verified by
+      # SHA-256 (the hash is the one in qpdf's signed qpdf-12.4.4.sha256), because
+      # Ubuntu's packaged qpdf is older and checks linearization less strictly.
+      # poppler-utils (pdfinfo) comes from Ubuntu's archive. CHUVADI_REQUIRE_QPDF=1
+      # turns a missing tool into a test failure instead of a silent pass.
+      - name: Install qpdf 12.4.4 (pinned by SHA-256, Ubuntu only)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          QPDF_VERSION: '12.4.4'
+          QPDF_ZIP_SHA256: '97a6a97d983827e9e89694b02936c41bd832af0646a7dd0058825cb4f6da4f04'
+        run: |
+          set -euo pipefail
+          zip="qpdf-${QPDF_VERSION}-bin-linux-x86_64.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$RUNNER_TEMP/$zip" \
+            "https://github.com/qpdf/qpdf/releases/download/v${QPDF_VERSION}/$zip"
+          echo "${QPDF_ZIP_SHA256}  $RUNNER_TEMP/$zip" | sha256sum --check --strict -
+          mkdir -p "$RUNNER_TEMP/qpdf"
+          unzip -q "$RUNNER_TEMP/$zip" -d "$RUNNER_TEMP/qpdf"
+          echo "$RUNNER_TEMP/qpdf/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/qpdf/bin/qpdf" --version | head -n 1 | grep -Fx "qpdf version ${QPDF_VERSION}"
+
+      - name: Install poppler-utils (pdfinfo, Ubuntu only)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends poppler-utils
+          pdfinfo -v
+
+      - name: Require the external checkers (Ubuntu only)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          qpdf --version | head -n 1
+          echo "CHUVADI_REQUIRE_QPDF=1" >> "$GITHUB_ENV"
+
       - name: Fetch Chuvadi.Fonts (pinned by SHA-256, D-147)
         shell: pwsh
         run: ./build/fetch-fonts.ps1
@@ -78,6 +119,9 @@ jobs:
 
       - name: Check formatting
         run: dotnet format --verify-no-changes --no-restore
+
+      - name: Check no-delete rule in build scripts (D-840)
+        run: python3 -I tools/check_no_delete.py
 
   pack-verify:
     name: Pack Verify

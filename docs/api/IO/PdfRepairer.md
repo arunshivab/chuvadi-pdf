@@ -15,7 +15,17 @@ public static class PdfRepairer
 __static__
 
 ```csharp
-static RepairReport Repair(Stream input, Stream output)
+static RepairReport Repair(Stream input, Stream output) => Repair(input, output, false)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `Repair`
+
+__static__
+
+```csharp
+static RepairReport Repair(Stream input, Stream output, bool allowSignatureInvalidation = false)
 ```
 
 Reconstructs `input` and writes a repaired PDF to `output`.
@@ -24,6 +34,7 @@ Reconstructs `input` and writes a repaired PDF to `output`.
 
 - `input` — The damaged PDF. Read in full.
 - `output` — Destination for the repaired PDF.
+- `allowSignatureInvalidation` — When `false` (the default) and the recovered document carries a digital signature, repair writes <b>no output</b> and returns a report with `RepairReport.SignatureRefused` set and an explanatory warning, because repair rewrites and renumbers the whole file, which would invalidate the signature. Pass `true` to repair it anyway, producing a file whose signature no longer verifies (the signature dictionary is still written, over a byte range the rewrite has changed); the report then carries a warning that the signature was invalidated. Repair keeps its "report, never throw" contract either way (3.37.0, D-632, F-2).
 
 **Returns:** A report describing what was recovered and rebuilt.
 

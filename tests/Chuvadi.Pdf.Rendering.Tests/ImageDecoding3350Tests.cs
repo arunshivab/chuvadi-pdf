@@ -75,15 +75,16 @@ public sealed class ImageDecoding3350Tests
 
     // I5: a 16-bit image is not drawn, and says why, as the raster route does.
     [Fact]
-    public void SixteenBit_GivesNoPixelsAndTheReason()
+    public void SixteenBit_DecodesUsingHighByte()
     {
-        List<PdfWarning> warnings = new List<PdfWarning>();
-        DecodedImage image = DecodeOnly("<</Type/XObject/Subtype/Image/Width 2/Height 1/BitsPerComponent 16/ColorSpace/DeviceGray", Bytes(0, 0, 255, 255), rasterWarnings: warnings);
+        // 3.37.0 (D-419 / E.3): 16-bpc images are now decoded (the high byte of
+        // each big-endian component) instead of being skipped. Two gray samples
+        // 0x0000 and 0xFFFF become black and white.
+        DecodedImage image = DecodeOnly("<</Type/XObject/Subtype/Image/Width 2/Height 1/BitsPerComponent 16/ColorSpace/DeviceGray", Bytes(0, 0, 255, 255));
 
-        image.Pixels.Should().BeNull();
-        image.Width.Should().Be(0);
-        image.SkipReason.Should().NotBeNullOrEmpty();
-        warnings.Select(w => w.Reason).Should().Contain(image.SkipReason);
+        image.Pixels.Should().Equal(0, 0, 0, 255, 255, 255, 255, 255);
+        image.Width.Should().Be(2);
+        image.SkipReason.Should().BeNullOrEmpty();
     }
 
     // I6: a CMYK JPEG stored inverted, read through /Decode as in 3.34.0.

@@ -1,6 +1,14 @@
 // Copyright 2025 Chuvadi Contributors
 // SPDX-License-Identifier: Apache-2.0
 // PHASE: Phase 2.1 — WPF rendering adapter
+// 3.37.0 (D-491): the WPF sink no longer silently drops content. Axial/radial
+// shadings draw with native WPF gradient brushes and mesh shadings (types 4-7)
+// draw as flat-filled triangles (the same page-space tessellation the SVG
+// renderer uses). Every image the shared raster decoder can decode is drawn
+// (via ImageDecoding, the same bridge the SVG image fix uses). Anything still
+// undrawable — a function-based shading already reported by the display-list
+// builder, a Type 3 glyph use or a tiling pattern — is reported through the
+// OnWarning channel instead of a silent `default: break`.
 
 using System;
 using System.Collections.Generic;
@@ -25,7 +33,9 @@ namespace Chuvadi.Pdf.Rendering.Wpf;
 /// <see cref="StreamGeometry"/> drawn with <see cref="DrawingContext.DrawGeometry"/>;
 /// <see cref="TextOp"/> becomes a <see cref="FormattedText"/> drawn with
 /// <see cref="DrawingContext.DrawText"/>; <see cref="ImageOp"/> becomes a
-/// <see cref="BitmapSource"/> drawn with <see cref="DrawingContext"/>.
+/// <see cref="BitmapSource"/> drawn with <see cref="DrawingContext"/>;
+/// <see cref="ShadingOp"/> becomes a gradient brush (axial/radial) or flat-filled
+/// mesh triangles (3.37.0, D-491).
 /// </para>
 /// <para>
 /// Coordinate handling: the renderer applies an outer
@@ -40,6 +50,11 @@ namespace Chuvadi.Pdf.Rendering.Wpf;
 /// </remarks>
 public sealed class WpfRenderer
 {
+    // Half the side of the page-space square a shading fills; the active clip
+    // (the shown box plus any open clip groups) bounds it, as `sh` fills the
+    // current clip. Matches the SVG renderer's nested-shading reach.
+    private const double ShadingReach = 20000;
+
     /// <summary>
     /// Gets or initialises which page box is shown (3.32.0, P2): the CropBox
     /// intersected with the MediaBox by default, or the whole MediaBox as
@@ -48,10 +63,29 @@ public sealed class WpfRenderer
     /// </summary>
     public PdfDisplayBox DisplayBox { get; init; }
 
+    // D-495: WPF fidelity gaps are reported once (not silently ignored). WPF's
+    // DrawingContext has no PDF blend-mode or per-operator soft-mask compositing,
+    // and a function-based (and other inexpressible) shading is not drawn; each is
+    // surfaced through the warning channel so the gap is visible, per D-491.
+    private bool _warnedBlend;
+    private bool _warnedSoftMask;
+    private bool _warnedShading;
+
+    private void ReportWpf(string reason) =>
+        Chuvadi.Pdf.Primitives.PdfWorkScope.ReportWarning(new Chuvadi.Pdf.Primitives.PdfWarning(
+            Chuvadi.Pdf.Primitives.PdfWarningKind.ContentOperatorSkipped, null, "WPF renderer", reason));
+
     /// <summary>Renders a page to a <see cref="DrawingVisual"/>.</summary>
     public DrawingVisual RenderPage(PdfDocument document, int pageIndex)
     {
         ArgumentNullException.ThrowIfNull(document);
+
+        // Enter a work scope so the renderer's own OnWarning reports (an image
+        // or op it cannot draw) reach the document's warning channel, as the
+        // SVG renderer does. The display-list builder reports its own warnings
+        // (e.g. an inexpressible shading) through the same channel.
+        using Chuvadi.Pdf.Primitives.PdfWorkScope scope = Chuvadi.Pdf.Primitives.PdfWorkScope.Enter(
+            document.Objects.Limits, onWarning: document.Objects.OnWarning);
         PageDisplayList list = DisplayListBuilder.Build(document, pageIndex);
         return Render(list);
     }
@@ -102,11 +136,36 @@ public sealed class WpfRenderer
 
         foreach (RenderOp op in list)
         {
+            // D-495: report the per-operator fidelity gaps once rather than
+            // ignoring them silently. The content is still drawn (without the
+            // blend mode / soft mask), so these are fidelity gaps, not dropped
+            // content — but the viewer should know they were not honoured.
+            if (op.SoftMask is not null && !_warnedSoftMask)
+            {
+                _warnedSoftMask = true;
+                ReportWpf("a per-operator soft mask (ExtGState /SMask) is not applied in the WPF renderer; the content is drawn without it.");
+            }
+
+            if (op.BlendMode != PdfBlendMode.Normal && !_warnedBlend)
+            {
+                _warnedBlend = true;
+                ReportWpf("a blend mode is not applied in the WPF renderer; the content is drawn with Normal blending.");
+            }
+
             switch (op)
             {
                 case PathOp p: DrawPath(dc, p); break;
                 case TextOp t: DrawText(dc, t); break;
                 case ImageOp i: DrawImage(dc, i); break;
+                case ShadingOp s:
+                    if (!s.IsExpressible && (s.MeshTriangles is null || s.MeshTriangles.Count == 0) && !_warnedShading)
+                    {
+                        _warnedShading = true;
+                        ReportWpf("a function-based (or otherwise inexpressible) shading is not drawn in the WPF renderer.");
+                    }
+
+                    DrawShading(dc, s);
+                    break;
                 case TransformOp xf:
                     if (xf.Push)
                     {
@@ -143,10 +202,27 @@ public sealed class WpfRenderer
 
                     break;
                 case BlendModeOp:
-                    // WPF doesn't expose PDF blend modes directly. Phase 2.2 will
-                    // approximate the most common ones (Multiply/Screen).
+                    // WPF's DrawingContext has no PDF blend-mode compositing. The
+                    // content under the blend is still drawn by its own ops (a
+                    // fidelity gap, not a dropped-content gap); D-495 surfaces it
+                    // once rather than ignoring it silently.
+                    if (!_warnedBlend)
+                    {
+                        _warnedBlend = true;
+                        ReportWpf("a blend mode is not applied in the WPF renderer; the content is drawn with Normal blending.");
+                    }
+
                     break;
-                default: break;
+                default:
+                    // Never drop an op silently (D-491): anything with no case
+                    // above (a Type 3 glyph use, a tiling pattern, a future op)
+                    // is reported so the caller's OnWarning sees it.
+                    Chuvadi.Pdf.Primitives.PdfWorkScope.ReportWarning(new Chuvadi.Pdf.Primitives.PdfWarning(
+                        Chuvadi.Pdf.Primitives.PdfWarningKind.ContentOperatorSkipped,
+                        null,
+                        "WPF renderer",
+                        op.GetType().Name + " is not drawn by the WPF renderer."));
+                    break;
             }
         }
         while (currentDepth > 0) { dc.Pop(); currentDepth--; }
@@ -342,12 +418,145 @@ public sealed class WpfRenderer
     private static void DrawImage(DrawingContext dc, ImageOp op)
     {
         BitmapSource? bitmap = TryDecodeBitmap(op);
-        if (bitmap is null) { return; }
+        if (bitmap is null)
+        {
+            // Every image the shared raster decoder can decode (1-bpc bilevel
+            // JBIG2/CCITT, 2/4/16-bpc, Indexed, /Decode, /SMask, /Mask, stencil
+            // masks, JPEG 2000) is drawn through it (D-491) — the same bridge the
+            // SVG image fix uses, so WPF draws what the raster PNG draws.
+            Chuvadi.Pdf.Rendering.DecodedImage decoded = Chuvadi.Pdf.Rendering.ImageDecoding.Decode(op);
+            if (decoded.Pixels is not null)
+            {
+                bitmap = BitmapFromRgba(decoded.Pixels, decoded.Width, decoded.Height);
+            }
+            else
+            {
+                // Never drop an image silently: report why it is not drawn.
+                Chuvadi.Pdf.Primitives.PdfWorkScope.ReportWarning(new Chuvadi.Pdf.Primitives.PdfWarning(
+                    Chuvadi.Pdf.Primitives.PdfWarningKind.ImageSkipped,
+                    null,
+                    "WPF renderer",
+                    decoded.SkipReason ?? "The image is not drawn."));
+                return;
+            }
+        }
+
         MatrixTransform xf = new(new Matrix(op.Transform.A, op.Transform.B,
             op.Transform.C, op.Transform.D, op.Transform.E, op.Transform.F));
         dc.PushTransform(xf);
         dc.DrawImage(bitmap, new System.Windows.Rect(0, 0, 1, 1));
         dc.Pop();
+    }
+
+    // A straight-alpha RGBA buffer (top row first), as the shared decoder
+    // returns it, as a frozen BGRA32 bitmap.
+    private static BitmapSource BitmapFromRgba(byte[] rgba, int width, int height)
+    {
+        byte[] bgra = new byte[rgba.Length];
+        for (int i = 0; i + 3 < rgba.Length; i += 4)
+        {
+            bgra[i] = rgba[i + 2];
+            bgra[i + 1] = rgba[i + 1];
+            bgra[i + 2] = rgba[i];
+            bgra[i + 3] = rgba[i + 3];
+        }
+
+        BitmapSource bitmap = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, bgra, width * 4);
+        bitmap.Freeze();
+        return bitmap;
+    }
+
+    // Draws a shading (the `sh` operator or a shading-pattern fill). Axial and
+    // radial gradients use native WPF gradient brushes; a mesh shading (types
+    // 4-7) draws as one flat-filled triangle per tessellated patch — the same
+    // page-space tessellation the SVG renderer uses, so it is built once and
+    // matches the SVG. A function-based (type 1) shading, or any other shading
+    // the display list could not express as stops or triangles, was already
+    // reported by DisplayListBuilder.EmitShadingOp, so it is not drawn again
+    // here (not a silent drop).
+    private static void DrawShading(DrawingContext dc, ShadingOp s)
+    {
+        if (s.MeshTriangles is { Count: > 0 } triangles)
+        {
+            byte alpha = ToByte(s.Opacity);
+            foreach (MeshTriangle t in triangles)
+            {
+                StreamGeometry tg = new();
+                using (StreamGeometryContext c = tg.Open())
+                {
+                    c.BeginFigure(new Point(t.Ax, t.Ay), isFilled: true, isClosed: true);
+                    c.LineTo(new Point(t.Bx, t.By), isStroked: false, isSmoothJoin: false);
+                    c.LineTo(new Point(t.Cx, t.Cy), isStroked: false, isSmoothJoin: false);
+                }
+
+                tg.Freeze();
+                SolidColorBrush brush = new(Color.FromArgb(alpha, ToByte(t.R), ToByte(t.G), ToByte(t.B)));
+                dc.DrawGeometry(brush, null, tg);
+            }
+
+            return;
+        }
+
+        if (s.IsExpressible && s.Stops.Count > 0)
+        {
+            Brush brush = s.IsRadial ? RadialBrush(s) : AxialBrush(s);
+
+            // Fill a large page-space square; the active clip (the shown box plus
+            // any open clip groups) bounds it, as `sh` fills the current clip.
+            System.Windows.Rect area = new(-ShadingReach, -ShadingReach, 2 * ShadingReach, 2 * ShadingReach);
+            if (s.Opacity < 1.0) { dc.PushOpacity(s.Opacity); }
+            dc.DrawRectangle(brush, null, area);
+            if (s.Opacity < 1.0) { dc.Pop(); }
+        }
+    }
+
+    // An axial (type 2) gradient as a WPF LinearGradientBrush in page space.
+    private static LinearGradientBrush AxialBrush(ShadingOp s)
+    {
+        LinearGradientBrush brush = new()
+        {
+            StartPoint = new Point(s.X0, s.Y0),
+            EndPoint = new Point(s.X1, s.Y1),
+            MappingMode = BrushMappingMode.Absolute,
+            SpreadMethod = GradientSpreadMethod.Pad,
+        };
+        foreach (ShadingStop stop in s.Stops)
+        {
+            brush.GradientStops.Add(new GradientStop(RgbColor(stop.R, stop.G, stop.B), stop.Offset));
+        }
+
+        brush.Freeze();
+        return brush;
+    }
+
+    // A radial (type 3) gradient as a WPF RadialGradientBrush. WPF's brush is
+    // concentric with a focal point, so circle 1 (centre X1/Y1, radius R1) is
+    // the outer circle and circle 0's centre is the focal point; the inner
+    // radius R0 is not expressible and is approximated as a focal point, as the
+    // SVG renderer also approximates it.
+    private static RadialGradientBrush RadialBrush(ShadingOp s)
+    {
+        RadialGradientBrush brush = new()
+        {
+            Center = new Point(s.X1, s.Y1),
+            GradientOrigin = new Point(s.X0, s.Y0),
+            RadiusX = s.R1,
+            RadiusY = s.R1,
+            MappingMode = BrushMappingMode.Absolute,
+            SpreadMethod = GradientSpreadMethod.Pad,
+        };
+        foreach (ShadingStop stop in s.Stops)
+        {
+            brush.GradientStops.Add(new GradientStop(RgbColor(stop.R, stop.G, stop.B), stop.Offset));
+        }
+
+        if (s.ShadingToPage is AffineMatrix m)
+        {
+            brush.Transform = new MatrixTransform(new Matrix(m.A, m.B, m.C, m.D, m.E, m.F));
+        }
+
+        brush.Freeze();
+        return brush;
     }
 
     private static BitmapSource? TryDecodeBitmap(ImageOp op)
@@ -381,8 +590,13 @@ public sealed class WpfRenderer
             img.Freeze();
             return img;
         }
-        // Raw RGB / Gray.
-        if (op.Format == ImageFormat.Raw && op.BitsPerComponent == 8)
+        // Raw RGB / Gray. N-2 (D-495): only genuine 8-bit device samples may be
+        // read as raw pixels. JPEG 2000 (ImageFormat.Jpx), non-device colour
+        // spaces, /Decode arrays and sub-8-bit images are not marked safe; they
+        // fall through to the shared ImageDecoding decoder in DrawImage, which
+        // decodes them correctly instead of painting the codestream or
+        // mis-coloured samples.
+        if (op.Format == ImageFormat.Raw && op.BitsPerComponent == 8 && op.RawFastPathSafe)
         {
             PixelFormat fmt = op.ColorSpace switch
             {
@@ -402,6 +616,14 @@ public sealed class WpfRenderer
             {
                 pixels = CmykToRgb(op.PixelData, op.Width, op.Height);
             }
+
+            // Guard against a short colour buffer so BitmapSource.Create does not
+            // read out of bounds; the shared decoder below then handles it.
+            if ((long)pixels.Length < (long)op.Width * op.Height * channels)
+            {
+                return null;
+            }
+
             int stride = op.Width * channels;
             return BitmapSource.Create(op.Width, op.Height, 96, 96, fmt, null, pixels, stride);
         }
@@ -419,8 +641,10 @@ public sealed class WpfRenderer
             colour = JpegRgbSamples.Read(op);
             channels = 3;
         }
-        else if (op.Format == ImageFormat.Raw)
+        else if (op.Format == ImageFormat.Raw && op.RawFastPathSafe)
         {
+            // N-2 (D-495): only genuine device samples; anything else falls through
+            // to ImageDecoding (which also composites the soft mask).
             colour = op.ColorSpace == PdfColorSpace.DeviceCmyk
                 ? ((long)op.PixelData.Length >= (long)op.Width * op.Height * 4 ? CmykToRgb(op.PixelData, op.Width, op.Height) : null)
                 : op.PixelData;
@@ -474,4 +698,8 @@ public sealed class WpfRenderer
             (byte)Math.Clamp(g * 255, 0, 255),
             (byte)Math.Clamp(b * 255, 0, 255));
     }
+
+    private static Color RgbColor(double r, double g, double b) => Color.FromRgb(ToByte(r), ToByte(g), ToByte(b));
+
+    private static byte ToByte(double v) => (byte)Math.Clamp(v * 255.0, 0, 255);
 }

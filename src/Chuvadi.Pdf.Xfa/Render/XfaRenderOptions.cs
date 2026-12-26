@@ -40,4 +40,16 @@ public sealed class XfaRenderOptions
     /// form renders with the values computed so far.
     /// </summary>
     public XfaScriptMode ScriptMode { get; init; } = XfaScriptMode.None;
+
+    /// <summary>
+    /// Gets an optional sink that receives one message for each embedded script
+    /// that is skipped because it failed to run or exhausted the per-render
+    /// budget (3.37.0, D-434, Tier 0 / XFA-04). Scripts still fail soft — a bad
+    /// script never aborts rendering — but a caller that passes a collection
+    /// (for example a <see cref="System.Collections.Generic.List{T}"/> of
+    /// <see cref="string"/>) is told which scripts were skipped instead of the
+    /// skips being silent. Null (the default) keeps the previous silent
+    /// behaviour.
+    /// </summary>
+    public System.Collections.Generic.ICollection<string>? ScriptDiagnostics { get; init; }
 }

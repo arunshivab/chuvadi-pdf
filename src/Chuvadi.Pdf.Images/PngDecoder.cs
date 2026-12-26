@@ -23,7 +23,7 @@ namespace Chuvadi.Pdf.Images;
 ///   <item>Colour types: Grayscale (0), RGB (2), Indexed (3), Grayscale+Alpha (4), RGBA (6)</item>
 ///   <item>Bit depths: 1, 2, 4, 8 (16-bit downsampled to 8-bit)</item>
 ///   <item>Row filters: None, Sub, Up, Average, Paeth</item>
-///   <item>Interlacing: None (Adam7 interlace not supported)</item>
+///   <item>Interlacing: None and Adam7 (interlace method 1), de-interlaced to the full image</item>
 /// </list>
 /// PNG Specification 1.2 — http://www.libpng.org/pub/png/spec/1.2/
 /// </remarks>
@@ -32,12 +32,44 @@ public static class PngDecoder
     private static readonly byte[] PngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
 
     /// <summary>
-    /// Decodes a PNG from a byte array.
+    /// Binary-compatibility overload for 3.36.0 callers (D-737): the 3.37.0 image
+    /// work added optional <c>limits</c>/<c>onWarning</c> parameters, which changed
+    /// the compiled signature, so this restores the original one-argument token
+    /// and forwards with the defaults. Keeps assemblies built against 3.36.0 working.
+    /// <para>
+    /// Unlike the signature-policy overloads, this forwards the 3.37.0 <b>safe
+    /// default</b> (<see cref="ImageDecodeLimits.Default"/>, a 256&#160;Mpx ceiling),
+    /// not 3.36.0's unlimited behaviour (G-1, D-755). 3.36.0 had no pixel ceiling,
+    /// so a binary built against it now refuses a valid PNG larger than 256&#160;Mpx
+    /// that it used to decode; raise or remove the ceiling by recompiling and
+    /// calling the overload that takes <see cref="ImageDecodeLimits"/>. The ceiling
+    /// is a resource guard, not a behaviour switch, so it is kept on by default for
+    /// old binaries too.
+    /// </para>
     /// </summary>
     /// <param name="data">The raw PNG bytes.</param>
     /// <returns>A decoded <see cref="ImageFrame"/>.</returns>
-    /// <exception cref="ImageException">Thrown on invalid PNG data.</exception>
-    public static ImageFrame Decode(byte[] data)
+    public static ImageFrame Decode(byte[] data) => Decode(data, null, null);
+
+    /// <summary>
+    /// Binary-compatibility overload for 3.36.0 callers (D-737); forwards to the
+    /// current signature with the defaults, including the 256&#160;Mpx
+    /// <see cref="ImageDecodeLimits.Default"/> ceiling (G-1, D-755).
+    /// </summary>
+    /// <param name="input">The stream positioned at the start of the PNG.</param>
+    /// <returns>A decoded <see cref="ImageFrame"/>.</returns>
+    public static ImageFrame Decode(Stream input) => Decode(input, null, null);
+
+
+    /// <summary>
+    /// Decodes a PNG from a byte array.
+    /// </summary>
+    /// <param name="data">The raw PNG bytes.</param>
+    /// <param name="limits">Size ceilings; <see langword="null"/> uses <see cref="ImageDecodeLimits.Default"/> (3.37.0 cp8, D-731).</param>
+    /// <param name="onWarning">Optional sink for non-fatal issues; may be <see langword="null"/>. Threaded for parity with the other decoders (3.37.0 cp8, D-731).</param>
+    /// <returns>A decoded <see cref="ImageFrame"/>.</returns>
+    /// <exception cref="ImageException">Thrown on invalid PNG data, or when the image exceeds <paramref name="limits"/>.</exception>
+    public static ImageFrame Decode(byte[] data, ImageDecodeLimits? limits = null, Action<string>? onWarning = null)
     {
         if (data is null)
         {
@@ -46,19 +78,27 @@ public static class PngDecoder
 
         using (MemoryStream ms = new MemoryStream(data))
         {
-            return Decode(ms);
+            return Decode(ms, limits, onWarning);
         }
     }
 
     /// <summary>
     /// Decodes a PNG from a stream.
     /// </summary>
-    public static ImageFrame Decode(Stream input)
+    /// <param name="input">The stream positioned at the start of the PNG.</param>
+    /// <param name="limits">Size ceilings; <see langword="null"/> uses <see cref="ImageDecodeLimits.Default"/>.</param>
+    /// <param name="onWarning">Optional sink for non-fatal issues; may be <see langword="null"/>.</param>
+    /// <returns>A decoded <see cref="ImageFrame"/>.</returns>
+    /// <exception cref="ImageException">Thrown on invalid PNG data, or when the image exceeds <paramref name="limits"/>.</exception>
+    public static ImageFrame Decode(Stream input, ImageDecodeLimits? limits = null, Action<string>? onWarning = null)
     {
         if (input is null)
         {
             throw new ArgumentNullException(nameof(input));
         }
+
+        ImageDecodeLimits lim = limits ?? ImageDecodeLimits.Default;
+        _ = onWarning; // reserved for parity with GifDecoder; PNG decode reports no non-fatal issues today.
 
         // Verify PNG signature (8 bytes)
         byte[] sig = new byte[8];
@@ -137,9 +177,22 @@ public static class PngDecoder
             throw new ImageException("PNG missing IHDR chunk.");
         }
 
-        if (interlace != 0)
+        if (interlace != 0 && interlace != 1)
         {
-            throw new ImageException("PNG Adam7 interlacing is not supported.");
+            throw new ImageException($"Unsupported PNG interlace method {interlace}.");
+        }
+
+        // 3.37.0 cp5 (D-708, F-1): refuse an oversized image from its header, before
+        // decompressing or allocating a pixel buffer, so a tiny file that claims a
+        // huge size (e.g. 65535×65535) fails fast with ImageException instead of
+        // overflowing the size arithmetic or demanding gigabytes. Computed in long.
+        long pngPixels = (long)width * height;
+        if (width <= 0 || height <= 0
+            || pngPixels > Array.MaxLength / 4 || pngPixels > lim.MaxPixels)
+        {
+            throw new ImageException(
+                $"PNG image is {width}×{height} ({pngPixels} pixels), beyond the decode limit of "
+                + $"{lim.MaxPixels} pixels.");
         }
 
         // Concatenate all IDAT chunks and decompress
@@ -161,8 +214,12 @@ public static class PngDecoder
 
         byte[] decompressed = DecompressZlib(compressed);
 
-        // Reconstruct pixels from filtered scanlines
-        return Reconstruct(decompressed, width, height, bitDepth, colorType, palette, transparency);
+        // Reconstruct pixels from filtered scanlines. An Adam7-interlaced stream
+        // (interlace method 1, PNG §2.6 / RFC 2083) carries seven reduced images
+        // back to back; de-interlace them. Otherwise reconstruct the single image.
+        return interlace == 1
+            ? ReconstructAdam7(decompressed, width, height, bitDepth, colorType, palette, transparency)
+            : Reconstruct(decompressed, width, height, bitDepth, colorType, palette, transparency);
     }
 
     // ── Zlib decompression ────────────────────────────────────────────────
@@ -322,67 +379,169 @@ public static class PngDecoder
     {
         for (int x = 0; x < width; x++)
         {
-            byte r, g, b, a;
+            WritePixel(buffer, row, x, x, y, bitDepth, colorType, palette, transparency);
+        }
+    }
 
-            switch (colorType)
+    // Decodes the pixel at sample index <paramref name="sampleX"/> of a
+    // reconstructed scanline and writes it to (<paramref name="destX"/>,
+    // <paramref name="destY"/>) in the buffer. For a non-interlaced row the
+    // sample index and the destination column are the same; for an Adam7 pass
+    // (PNG §2.6) the pass packs its samples consecutively while they scatter to
+    // their own columns and rows on the full canvas, so the two differ.
+    private static void WritePixel(
+        PixelBuffer buffer, byte[] row, int sampleX, int destX, int destY,
+        byte bitDepth, byte colorType, byte[]? palette, byte[]? transparency)
+    {
+        byte r, g, b, a;
+
+        switch (colorType)
+        {
+            case 0: // Grayscale
+                byte gray = SampleAt(row, sampleX, 1, bitDepth);
+                r = g = b = gray;
+                a = transparency != null && transparency.Length >= 2
+                    && ((transparency[0] << 8) | transparency[1]) == gray
+                    ? (byte)0 : (byte)255;
+                break;
+
+            case 2: // RGB
+                r = SampleAt(row, sampleX * 3, 1, bitDepth);
+                g = SampleAt(row, sampleX * 3 + 1, 1, bitDepth);
+                b = SampleAt(row, sampleX * 3 + 2, 1, bitDepth);
+                a = 255;
+                break;
+
+            case 3: // Indexed
+                int idx = SampleAt(row, sampleX, 1, bitDepth);
+                int pi = idx * 3;
+                r = palette != null && pi + 2 < palette.Length ? palette[pi] : (byte)0;
+                g = palette != null && pi + 2 < palette.Length ? palette[pi + 1] : (byte)0;
+                b = palette != null && pi + 2 < palette.Length ? palette[pi + 2] : (byte)0;
+                a = transparency != null && idx < transparency.Length
+                    ? transparency[idx] : (byte)255;
+                break;
+
+            case 4: // Grayscale + Alpha
+                byte ga = bitDepth == 16
+                    ? row[sampleX * 4]
+                    : row[sampleX * 2];
+                r = g = b = ga;
+                a = bitDepth == 16 ? row[sampleX * 4 + 2] : row[sampleX * 2 + 1];
+                break;
+
+            case 6: // RGBA
+                if (bitDepth == 16)
+                {
+                    r = row[sampleX * 8];
+                    g = row[sampleX * 8 + 2];
+                    b = row[sampleX * 8 + 4];
+                    a = row[sampleX * 8 + 6];
+                }
+                else
+                {
+                    r = row[sampleX * 4];
+                    g = row[sampleX * 4 + 1];
+                    b = row[sampleX * 4 + 2];
+                    a = row[sampleX * 4 + 3];
+                }
+                break;
+
+            default:
+                r = g = b = a = 0;
+                break;
+        }
+
+        buffer.SetPixelBgra(destX, destY, b, g, r, a);
+    }
+
+    // Adam7 pass geometry (PNG §2.6, RFC 2083 figure): starting column, column
+    // step, starting row, row step for each of the seven passes.
+    private static readonly int[] Adam7ColStart = { 0, 4, 0, 2, 0, 1, 0 };
+    private static readonly int[] Adam7ColStep = { 8, 8, 4, 4, 2, 2, 1 };
+    private static readonly int[] Adam7RowStart = { 0, 0, 4, 0, 2, 0, 1 };
+    private static readonly int[] Adam7RowStep = { 8, 8, 8, 4, 4, 2, 2 };
+
+    private static ImageFrame ReconstructAdam7(
+        byte[] raw, int width, int height,
+        byte bitDepth, byte colorType,
+        byte[]? palette, byte[]? transparency)
+    {
+        int samplesPerPixel = colorType switch
+        {
+            0 => 1, // Grayscale
+            2 => 3, // RGB
+            3 => 1, // Indexed
+            4 => 2, // Grayscale + Alpha
+            6 => 4, // RGBA
+            _ => throw new ImageException($"Unsupported PNG colour type {colorType}."),
+        };
+
+        int bpp = Math.Max(1, samplesPerPixel * bitDepth / 8);
+
+        PixelBuffer buffer = new PixelBuffer(width, height);
+        int rawOffset = 0;
+
+        for (int pass = 0; pass < 7; pass++)
+        {
+            int colStart = Adam7ColStart[pass];
+            int colStep = Adam7ColStep[pass];
+            int rowStart = Adam7RowStart[pass];
+            int rowStep = Adam7RowStep[pass];
+
+            // Pixels across and scanlines down for this reduced image.
+            int passWidth = width > colStart ? (width - colStart + colStep - 1) / colStep : 0;
+            int passHeight = height > rowStart ? (height - rowStart + rowStep - 1) / rowStep : 0;
+
+            if (passWidth == 0 || passHeight == 0)
             {
-                case 0: // Grayscale
-                    byte gray = SampleAt(row, x, 1, bitDepth);
-                    r = g = b = gray;
-                    a = transparency != null && transparency.Length >= 2
-                        && ((transparency[0] << 8) | transparency[1]) == gray
-                        ? (byte)0 : (byte)255;
-                    break;
-
-                case 2: // RGB
-                    r = SampleAt(row, x * 3, 1, bitDepth);
-                    g = SampleAt(row, x * 3 + 1, 1, bitDepth);
-                    b = SampleAt(row, x * 3 + 2, 1, bitDepth);
-                    a = 255;
-                    break;
-
-                case 3: // Indexed
-                    int idx = SampleAt(row, x, 1, bitDepth);
-                    int pi = idx * 3;
-                    r = palette != null && pi + 2 < palette.Length ? palette[pi] : (byte)0;
-                    g = palette != null && pi + 2 < palette.Length ? palette[pi + 1] : (byte)0;
-                    b = palette != null && pi + 2 < palette.Length ? palette[pi + 2] : (byte)0;
-                    a = transparency != null && idx < transparency.Length
-                        ? transparency[idx] : (byte)255;
-                    break;
-
-                case 4: // Grayscale + Alpha
-                    byte ga = bitDepth == 16
-                        ? row[x * 4]
-                        : row[x * 2];
-                    r = g = b = ga;
-                    a = bitDepth == 16 ? row[x * 4 + 2] : row[x * 2 + 1];
-                    break;
-
-                case 6: // RGBA
-                    if (bitDepth == 16)
-                    {
-                        r = row[x * 8];
-                        g = row[x * 8 + 2];
-                        b = row[x * 8 + 4];
-                        a = row[x * 8 + 6];
-                    }
-                    else
-                    {
-                        r = row[x * 4];
-                        g = row[x * 4 + 1];
-                        b = row[x * 4 + 2];
-                        a = row[x * 4 + 3];
-                    }
-                    break;
-
-                default:
-                    r = g = b = a = 0;
-                    break;
+                // An empty pass contributes no bytes to the stream.
+                continue;
             }
 
-            buffer.SetPixelBgra(x, y, b, g, r, a);
+            int rowBytes = (passWidth * samplesPerPixel * bitDepth + 7) / 8;
+            byte[] prevRow = new byte[rowBytes];
+
+            for (int passRow = 0; passRow < passHeight; passRow++)
+            {
+                if (rawOffset >= raw.Length)
+                {
+                    throw new ImageException("PNG scanline data truncated.");
+                }
+
+                byte filterByte = raw[rawOffset++];
+                byte[] row = new byte[rowBytes];
+
+                int toCopy = Math.Min(rowBytes, raw.Length - rawOffset);
+                Array.Copy(raw, rawOffset, row, 0, toCopy);
+                rawOffset += rowBytes;
+
+                ApplyFilter(filterByte, row, prevRow, bpp);
+
+                int destY = rowStart + passRow * rowStep;
+                for (int i = 0; i < passWidth; i++)
+                {
+                    int destX = colStart + i * colStep;
+                    WritePixel(buffer, row, i, destX, destY, bitDepth, colorType, palette, transparency);
+                }
+
+                byte[] temp = prevRow;
+                prevRow = row;
+                row = temp;
+            }
         }
+
+        ImageColorFormat format = colorType switch
+        {
+            0 => ImageColorFormat.Gray8,
+            2 => ImageColorFormat.Rgb24,
+            3 => ImageColorFormat.Rgb24,
+            4 => ImageColorFormat.Gray8,
+            6 => ImageColorFormat.Rgba32,
+            _ => ImageColorFormat.Rgb24,
+        };
+
+        return new ImageFrame(buffer, format);
     }
 
     private static byte SampleAt(byte[] row, int index, int samplesPerPixel, byte bitDepth)

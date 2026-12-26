@@ -79,6 +79,38 @@ public sealed class RedactionReport
     /// JavaScript that does not match is kept as it was.
     /// </summary>
     public int ScriptsRemoved { get; internal init; }
+
+    /// <summary>
+    /// Gets one message per form XObject that is drawn on more than one page
+    /// and had content removed when it was redacted (3.37.0, RED-07). A shared
+    /// form is rewritten once for all its placements, so redaction that covers
+    /// it under one placement also removes that content under the others —
+    /// including placements the rectangles did not cover. Review the listed
+    /// pages, or place the form's content on separate XObjects, when that is not
+    /// intended. Empty when no shared form was redacted.
+    /// </summary>
+    public IReadOnlyList<string> SharedFormsRedactedAcrossPages { get; internal init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Gets the zero-based indices of pages the caller asked to redact (by
+    /// rectangle) that could not be mapped to a page object and so were not
+    /// redacted (3.37.0, D-526 N-9). A page whose dictionary omits the required
+    /// <c>/Type /Page</c> is now found through the same page-tree walk the
+    /// renderer uses, so this is normally empty; a page reported here was left
+    /// unchanged rather than skipped silently, and its content was not redacted.
+    /// </summary>
+    public IReadOnlyList<int> PagesNotRedacted { get; internal init; } = Array.Empty<int>();
+
+    /// <summary>
+    /// Gets a value indicating whether the redacted document carried a digital
+    /// signature (a signed <c>/ByteRange</c> or a catalog <c>/Perms</c>) that was
+    /// invalidated by the redaction (3.37.0, D-528). True only when the caller
+    /// opted in with <see cref="RedactionOptions.AllowSignatureInvalidation"/>;
+    /// without that opt-in a signed document is refused with
+    /// <see cref="Chuvadi.Pdf.Documents.SignedDocumentModificationException"/>
+    /// instead.
+    /// </summary>
+    public bool SignaturesInvalidated { get; internal init; }
 }
 
 /// <summary>
@@ -157,6 +189,13 @@ internal sealed class RedactCounts
     internal int FieldValuesCleared { get; set; }
 
     internal int AlternateTextsRemoved { get; set; }
+
+    // RED-07 (3.37.0): whether any drawn content (glyphs, images or paths) was
+    // removed — used to decide whether redacting a shared form is worth warning
+    // about. Field, annotation and alternate-text counts are page-level, not
+    // form content, so they are not included.
+    internal bool AnyContentRemoved =>
+        GlyphsRemoved > 0 || ImagesBlanked > 0 || ImagesRemoved > 0 || PathsCut > 0 || PathsRemoved > 0;
 
     internal void Add(RedactCounts other)
     {

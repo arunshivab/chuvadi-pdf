@@ -10,7 +10,7 @@ using System.IO;
 using System.Text;
 using Chuvadi.Pdf.Documents;
 using Chuvadi.Pdf.Operations;
-using Chuvadi.Pdf.Primitives;
+using Chuvadi.Pdf.TestSupport;
 using Chuvadi.Pdf.Text;
 using FluentAssertions;
 using Xunit;
@@ -42,9 +42,12 @@ public sealed class IndicAppearanceText3330Tests
         using MemoryStream output = new MemoryStream();
         AnnotationFlattener.Flatten(output, doc);
 
-        using PdfDocument flat = PdfDocument.Open(new MemoryStream(output.ToArray()));
+        byte[] flattened = output.ToArray();
+        using PdfDocument flat = PdfDocument.Open(new MemoryStream(flattened));
         new TextExtractor(flat.Objects).ExtractText(flat.Pages[0]).Trim().Should().Be(Value);
-        AllStreamText(flat).Should().Contain("/ActualText");
+        // D-508 §A: assert against the WHOLE file (oracle), not the lazily-loaded
+        // object set.
+        PdfFileOracle.Read(flattened).Contains("/ActualText").Should().BeTrue();
     }
 
     [Fact]
@@ -81,32 +84,5 @@ public sealed class IndicAppearanceText3330Tests
         }
 
         return sb.Append('>').ToString();
-    }
-
-    private static string AllStreamText(PdfDocument doc)
-    {
-        StringBuilder sb = new StringBuilder();
-        foreach (Chuvadi.Pdf.Objects.PdfIndirectObject obj in doc.Objects.Objects)
-        {
-            if (doc.Objects.Resolve(obj.Value) is PdfStream stream && !stream.Dictionary.ContainsKey(PdfName.Intern("Length1")))
-            {
-                sb.Append(Encoding.Latin1.GetString(Decoded(stream)));
-            }
-        }
-
-        return sb.ToString();
-    }
-
-    private static byte[] Decoded(PdfStream stream)
-    {
-        if (!stream.Dictionary.ContainsKey(PdfName.Intern("Filter")))
-        {
-            return stream.RawBytes;
-        }
-
-        using System.IO.Compression.ZLibStream z = new System.IO.Compression.ZLibStream(new MemoryStream(stream.RawBytes), System.IO.Compression.CompressionMode.Decompress);
-        using MemoryStream output = new MemoryStream();
-        z.CopyTo(output);
-        return output.ToArray();
     }
 }

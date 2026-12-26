@@ -19,7 +19,17 @@ Rendering and text extraction never execute any of this content (see docs/EMBEDD
 __static__
 
 ```csharp
-static SanitizeReport Sanitize(PdfDocument document, Stream output, SanitizeOptions? options = null)
+static SanitizeReport Sanitize(PdfDocument document, Stream output, SanitizeOptions? options) => Sanitize(document, output, options, false)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `Sanitize`
+
+__static__
+
+```csharp
+static SanitizeReport Sanitize(PdfDocument document, Stream output, SanitizeOptions? options = null, bool allowSignatureInvalidation = false)
 ```
 
 Writes a disarmed copy of `document` to `output`.
@@ -29,6 +39,7 @@ Writes a disarmed copy of `document` to `output`.
 - `document` — The document to sanitize. It is not changed.
 - `output` — The stream to write the sanitized PDF to.
 - `options` — What to remove; null for the defaults (everything).
+- `allowSignatureInvalidation` — When `false` (the default) and the source carries a digital signature, the write is refused with a `SignedDocumentModificationException`, because rewriting the file invalidates the signature; pass `true` to rewrite anyway, reporting the voided signature through `OnWarning` (3.37.0, D-530).
 
 **Returns:** What was removed. <exception cref="ArgumentNullException">`document` or `output` is null.</exception> <exception cref="OperationsException"> The document is encrypted and `SanitizeOptions.AllowEncryptedInput` is false. </exception>
 
@@ -40,7 +51,7 @@ __static__
 static SanitizeReport Inspect(PdfDocument document, SanitizeOptions? options = null)
 ```
 
-Reports the active content in `document` without changing or writing anything: what `Sanitize` would remove with the same options.
+Reports the active content in `document` without changing or writing anything: what `Sanitize(Chuvadi.Pdf.Documents.PdfDocument, System.IO.Stream, Chuvadi.Pdf.Operations.SanitizeOptions)` would remove with the same options.
 
 **Parameters**
 

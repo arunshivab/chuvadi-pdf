@@ -10,7 +10,7 @@ public static class RedactionVerifier
 
 ## Remarks
 
-Text is matched per glyph on an approximate ink box (the middle 80% of the glyph's advance, from the baseline to 0.7 em), so a neighbouring glyph that merely abuts a rectangle is not reported. Invisible text (render mode 3 or clip-only) and fully transparent paint are not reported. A shading is reported when its clip covers part of a region (3.35.0; before, shadings were not reported). `RedactionVerifier.VerifyPatterns` checks a pattern redaction (3.35.0).
+Text is matched per glyph on the same box the redactor uses to decide removal (the middle of the glyph's advance, 0.2–0.8, from just below the baseline to 0.7 em), so a neighbouring glyph that merely abuts a rectangle is not reported and a glyph the redactor would not remove does not raise a false alarm. Invisible and clip-only text (render modes 3 and 7) <em>are</em> reported (3.37.0, D-434 / RED-09): their bytes are still extractable, so unremoved invisible text in a region is a leak. Fully transparent paint is not reported. A shading is reported when its clip covers part of a region (3.35.0). `RedactionVerifier.VerifyPatterns` checks a pattern redaction (3.35.0).
 
 ## Methods
 

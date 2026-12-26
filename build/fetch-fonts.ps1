@@ -66,9 +66,14 @@ foreach ($package in $Packages) {
         continue
     }
 
+    # No-delete rule (D-830/D-840): never Remove-Item; move a leftover partial
+    # download aside into a timestamped _to_delete beside the feed and print the path.
+    $trash = Join-Path (Split-Path $target -Parent) ("_to_delete\fetch-fonts-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
     $partial = "$target.download"
     if (Test-Path $partial) {
-        Remove-Item $partial -Force
+        New-Item -ItemType Directory -Force -Path $trash | Out-Null
+        Move-Item -LiteralPath $partial -Destination (Join-Path $trash ("partial-" + [System.IO.Path]::GetRandomFileName()))
+        Write-Host "${id}: moved a leftover partial download aside into $trash - delete it yourself when ready."
     }
 
     Write-Host "${id}: downloading $($package.Url)"
@@ -83,7 +88,10 @@ foreach ($package in $Packages) {
 
     $actual = Get-Sha256 $partial
     if ($actual -ne $package.Sha256) {
-        Remove-Item $partial -Force
+        # No-delete rule (D-830/D-840): move the bad download aside, don't delete it.
+        New-Item -ItemType Directory -Force -Path $trash | Out-Null
+        Move-Item -LiteralPath $partial -Destination (Join-Path $trash ("bad-" + [System.IO.Path]::GetRandomFileName()))
+        Write-Host "${id}: moved the mismatched download aside into $trash - delete it yourself when ready."
         throw "${id}: SHA-256 mismatch. Expected $($package.Sha256), got $actual. The file was not kept."
     }
 

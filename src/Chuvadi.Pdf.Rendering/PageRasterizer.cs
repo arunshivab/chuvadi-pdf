@@ -126,7 +126,7 @@ public sealed class PageRasterizer
     // reporting failures outside the documented set as PdfCorruptionException.
     private T Guard<T>(Func<T> work, CancellationToken cancellationToken)
     {
-        using PdfWorkScope scope = PdfWorkScope.Enter(_objects.Limits, cancellationToken);
+        using PdfWorkScope scope = PdfWorkScope.Enter(_objects.Limits, cancellationToken, _objects.OnWarning);
         try
         {
             return work();
@@ -250,7 +250,7 @@ public sealed class PageRasterizer
         double hintScale = options.Hinting == HintingMode.Off ? 0.0 : options.Scale;
         bool lightHint = options.Hinting == HintingMode.Light;
         PageDisplayList list = DisplayListBuilder.Build(
-            page, _objects, options.VisibilityFor(page), options.AnnotationMode, hintScale, lightHint, options.AutohintUnhintedFonts);
+            page, _objects, options.VisibilityFor(page), options.AnnotationMode, hintScale, lightHint, options.AutohintUnhintedFonts, options.ViewerStyleStreamJoin, options.CmykOutputIntent, options.CjkFallbackFont);
 
         if (list.Ops.Count == 0)
         {
@@ -264,6 +264,7 @@ public sealed class PageRasterizer
         // default; content outside it falls outside the buffer.
         Transform outer = Transform.CreateTranslation(-box.X1, -box.Y1);
         PageRasterizer painter = new PageRasterizer(_objects, options);
+        painter.PaintOpObserver = PaintOpObserver; // 3.37.0 cp6 (D-715): test-only seam; null in normal use
         painter.PaintPageGroup(list, buffer, pageH, outer);
         return buffer;
     }
@@ -277,6 +278,16 @@ public sealed class PageRasterizer
     // pages paint straight onto the background, unchanged.
     private void PaintPageGroup(PageDisplayList list, PixelBuffer buffer, double pageHeight, Transform outer)
     {
+        // 3.37.0 (overprint cp43, D-463): a page that uses overprint composites in
+        // CMYK page-wide so overprint preserves backdrop colorants. Engaged only
+        // when the page sets overprint; all other pages take the paths below and
+        // stay byte-identical.
+        if (UsesOverprint(list))
+        {
+            PaintPageInCmyk(list, buffer, pageHeight, outer);
+            return;
+        }
+
         if (!UsesBlendModes(list))
         {
             PaintDisplayList(list, buffer, pageHeight, outer);
@@ -675,7 +686,7 @@ public sealed class PageRasterizer
         double hintScale = options.Hinting == HintingMode.Off ? 0.0 : options.Scale;
         bool lightHint = options.Hinting == HintingMode.Light;
         PageDisplayList list = DisplayListBuilder.Build(
-            page, _objects, options.VisibilityFor(page), options.AnnotationMode, hintScale, lightHint, options.AutohintUnhintedFonts);
+            page, _objects, options.VisibilityFor(page), options.AnnotationMode, hintScale, lightHint, options.AutohintUnhintedFonts, options.ViewerStyleStreamJoin, options.CmykOutputIntent, options.CjkFallbackFont);
         if (list.Ops.Count == 0)
         {
             return;
@@ -744,6 +755,14 @@ public sealed class PageRasterizer
 
     // ── Display list painter ──────────────────────────────────────────────
 
+    // Test-only seam (3.37.0 cp6, D-715): invoked once per paint operator, just
+    // before the per-operator cancellation poll in PaintDisplayList, so a test can
+    // cancel from inside the paint phase and prove the paint loop honours
+    // cancellation. It is null in all normal use and is set only through
+    // InternalsVisibleTo from the render tests; it is not public API and changes
+    // no rendered output.
+    internal System.Action? PaintOpObserver;
+
     /// <summary>
     /// Paints a display list into the pixel buffer.
     /// </summary>
@@ -771,6 +790,7 @@ public sealed class PageRasterizer
     {
         foreach (RenderOp op in list.Ops)
         {
+            PaintOpObserver?.Invoke();
             PdfWorkScope.ThrowIfCancellationRequested();
             switch (op)
             {
@@ -788,6 +808,12 @@ public sealed class PageRasterizer
                     break;
                 case NestedDisplayListOp np:
                     PaintNestedOp(np, buffer, pageHeight, outerTransform, ambientClip);
+                    break;
+                case FunctionShadeOp fsh:
+                    PaintFunctionShadeOp(fsh, buffer, pageHeight, outerTransform, ambientClip);
+                    break;
+                case MeshShadeOp msh:
+                    PaintMeshShadeOp(msh, buffer, pageHeight, outerTransform, ambientClip);
                     break;
                 case ShadeOp sh:
                     PaintShadeOp(sh, buffer, pageHeight, outerTransform, ambientClip);
@@ -1215,7 +1241,7 @@ public sealed class PageRasterizer
         _scanline.BlendMode = op.BlendMode;
         _scanline.SoftMask = MaskFor(op, buffer, pageHeight, outerTransform);
         _scanline.SoftMaskWidth = buffer.Width;
-        _scanline.Fill(buffer, subPaths, op.Color, op.Rule, clip);
+        _scanline.Fill(buffer, subPaths, op.DisplayRgb ?? op.Color, op.Rule, clip);
         _scanline.BlendMode = PdfBlendMode.Normal;
         _scanline.SoftMask = null;
     }
@@ -1375,7 +1401,7 @@ public sealed class PageRasterizer
         _scanline.BlendMode = op.BlendMode;
         _scanline.SoftMask = MaskFor(op, buffer, pageHeight, outerTransform);
         _scanline.SoftMaskWidth = buffer.Width;
-        _scanline.Fill(buffer, filled, op.Style.Color, FillRule.NonZeroWinding, clip);
+        _scanline.Fill(buffer, filled, op.DisplayRgb ?? op.Style.Color, FillRule.NonZeroWinding, clip);
         _scanline.BlendMode = PdfBlendMode.Normal;
         _scanline.SoftMask = null;
     }
@@ -1394,7 +1420,7 @@ public sealed class PageRasterizer
         _scanline.BlendMode = op.BlendMode;
         _scanline.SoftMask = MaskFor(op, buffer, pageHeight, outerTransform);
         _scanline.SoftMaskWidth = buffer.Width;
-        _scanline.Fill(buffer, subPaths, op.Color, FillRule.NonZeroWinding, clip);
+        _scanline.Fill(buffer, subPaths, op.DisplayRgb ?? op.Color, FillRule.NonZeroWinding, clip);
         _scanline.BlendMode = PdfBlendMode.Normal;
         _scanline.SoftMask = null;
     }
@@ -1468,6 +1494,36 @@ public sealed class PageRasterizer
         // object of the form that sets no mask of its own uses it.
         if (op.Layered)
         {
+            // 3.37.0 (#68, cp39c, D-460): an isolated knockout group composites
+            // through the shape path, where shape (not alpha) drives replacement,
+            // in RGB or CMYK. Non-isolated knockout keeps the existing path.
+            if (op.ShapeEngaged && op.Knockout && op.Isolated)
+            {
+                PaintShapeKnockoutGroup(op, buffer, pageHeight, outerTransform, ambientClip);
+                return;
+            }
+
+            // 3.37.0 (#68, cp39, D-460): a shape-engaged group (one painting
+            // under /AIS) composites with a shape channel so /AIS is exact. This
+            // subsumes the CMYK path when the group is also CMYK (channels = 4).
+            if (op.ShapeEngaged && !op.Knockout)
+            {
+                PaintShapeGroup(op, buffer, pageHeight, outerTransform, ambientClip);
+                return;
+            }
+
+            // 3.37.0 (#68, D-457): an isolated group whose blend colour space is
+            // CMYK composites in CMYK. A non-isolated CMYK group with a Normal
+            // blend stays on the RGB path (D3), and a CMYK knockout group is a
+            // later checkpoint — both fall through to PaintLayeredGroup.
+            if (op.BlendSpace == GroupBlendSpace.Cmyk
+                && !op.Knockout
+                && (op.Isolated || op.BlendMode != PdfBlendMode.Normal))
+            {
+                PaintCmykIsolatedGroup(op, buffer, pageHeight, outerTransform, ambientClip);
+                return;
+            }
+
             PaintLayeredGroup(op, buffer, pageHeight, outerTransform, ambientClip);
             return;
         }
@@ -1491,6 +1547,16 @@ public sealed class PageRasterizer
     // Most objects of a knockout group drawn one by one; past this the group
     // is drawn as an ordinary layer.
     private const int MaxKnockoutObjects = 256;
+
+    // 3.37.0 (#68 cp39, D-460 Finding 1): a CMYK or shape-channel group layer is
+    // a full-page extra buffer; past these bounds the group falls back SILENTLY
+    // to ordinary RGB compositing (the rasterizer has no warning channel, like
+    // every other raster budget). Documented in KNOWN-LIMITATIONS.
+    private const long MaxGroupLayerPixels = 8_000_000;
+    private const int MaxGroupLayerDepth = 4;
+
+    // Nesting depth of CMYK/shape group layers currently being composited.
+    private int _groupLayerDepth;
 
     // 3.35.0 (backlog 64, D-370): a transparency group drawn into a layer of
     // its own, then composited onto the page as one object with the group's
@@ -1575,6 +1641,714 @@ public sealed class PageRasterizer
                 LerpPixel(buffer, x, y, before.Slice(o, 4), b, g, r, a, weight);
             }
         }
+    }
+
+    // 3.37.0 (#68, D-457): a transparency group whose blend colour space is
+    // CMYK composites its interior in CMYK, so separable blend modes act per
+    // cyan/magenta/yellow/key channel rather than per RGB channel. The interior
+    // is painted object by object into a CMYK accumulation buffer, then
+    // converted to RGB once at the group boundary (the same naive CMYK→RGB
+    // formula vector CMYK fills deposit through) and composited onto the page
+    // with the group's constant alpha, blend mode and soft mask. Routed here
+    // only for isolated CMYK groups; a non-isolated CMYK group with a Normal
+    // blend stays on the RGB path (D3) and CMYK knockout is a later checkpoint.
+    private void PaintCmykIsolatedGroup(
+        NestedDisplayListOp op, PixelBuffer buffer,
+        double pageHeight, Transform outerTransform, ClipRegion? ambientClip)
+    {
+        int width = buffer.Width;
+        int height = buffer.Height;
+
+        // D-460 Finding 1: past the caps, fall back silently to RGB compositing.
+        if ((long)width * height > MaxGroupLayerPixels || _groupLayerDepth >= MaxGroupLayerDepth)
+        {
+            PaintLayeredGroup(op, buffer, pageHeight, outerTransform, ambientClip);
+            return;
+        }
+
+        float[]? mask = op.SoftMask is not null
+            ? GetSoftMask(op.SoftMask, buffer, pageHeight, outerTransform)
+            : _ambientMask;
+        PdfWorkScope.ChargeMemory((long)width * height * CmykBuffer.BytesPerPixel);
+        CmykBuffer layer = new CmykBuffer(width, height);
+        _groupLayerDepth++;
+
+        Transform innerToPage = op.CtmComposition.Multiply(outerTransform);
+        ClipRegion? parentClip = CombineClips(
+            BuildClipRegion(op.Clips, pageHeight, outerTransform), ambientClip);
+
+        // Each interior object is rendered alone into a scratch buffer to get its
+        // anti-aliased coverage; its native CMYK colour (for a solid-colour fill,
+        // stroke or glyph) or, failing that, its rendered colour converted to
+        // CMYK is deposited into the CMYK layer in CMYK. Shared with the page-level
+        // overprint path (PaintPageInCmyk).
+        CompositeOpsIntoCmyk(op.Inner.Ops, layer, width, height, pageHeight, innerToPage, parentClip);
+
+        float groupAlpha = (float)Math.Clamp(op.LayerAlpha, 0.0, 1.0);
+        for (int y = 0; y < height; y++)
+        {
+            PdfWorkScope.ThrowIfCancellationRequested();
+            for (int x = 0; x < width; x++)
+            {
+                (float c, float m, float yv, float k, float a) = layer.Get(x, y);
+                if (a <= 0f)
+                {
+                    continue;
+                }
+
+                ColorF rgb = ColorF.FromCmyk(c, m, yv, k).ToRgb();
+                ColorF src = ColorF.FromRgb(rgb.R, rgb.G, rgb.B, a * groupAlpha);
+                WriteBlended(buffer, x, y, src, op.BlendMode, mask, width);
+            }
+        }
+
+        _groupLayerDepth--;
+    }
+
+    // 3.37.0 (#68 / overprint cp43): composite an op list into a CMYK accumulation
+    // buffer. Each op is rendered alone into a scratch RGB buffer for its
+    // anti-aliased coverage (clip, soft mask, alpha), then its native/uniform CMYK
+    // colour — or, for other content, its rendered colour converted to CMYK — is
+    // deposited per CMYK channel, honouring overprint (PDF §8.6.3). Shared by the
+    // isolated CMYK group (PaintCmykIsolatedGroup) and the page-level overprint
+    // path (PaintPageInCmyk).
+    private void CompositeOpsIntoCmyk(
+        IReadOnlyList<RenderOp> ops, CmykBuffer layer, int width, int height,
+        double pageHeight, Transform innerToPage, ClipRegion? parentClip)
+    {
+        PixelBuffer shape = new PixelBuffer(width, height);
+        float[]? outerMask = _ambientMask;
+        _ambientMask = null;
+        try
+        {
+            foreach (RenderOp child in ops)
+            {
+                PdfWorkScope.ThrowIfCancellationRequested();
+                PageDisplayList single = new PageDisplayList(new RenderOp[] { child }, 0, 0);
+                PaintDisplayList(single, shape, pageHeight, innerToPage, parentClip);
+                if (!Bounds(shape, out int x0, out int y0, out int x1, out int y1, out int _))
+                {
+                    continue;
+                }
+
+                ColorF? solid = UniformColor(child);
+                PdfBlendMode childMode = BlendModes.IsNonSeparable(child.BlendMode)
+                    ? PdfBlendMode.Normal
+                    : child.BlendMode;
+
+                // A CMYK image child deposits native CMYK ink (same geometry as
+                // CompositeImage); any other child keeps the RGB-rounded colour.
+                // Coverage still comes from the scratch render, so clip, soft mask,
+                // alpha and AA are unchanged.
+                DrawImageOp? cmykImage = solid is null && child is DrawImageOp dio && dio.Image.HasCmyk ? dio : null;
+                Transform imageToOuter = default;
+                double imageScale = 0;
+                if (cmykImage is not null)
+                {
+                    imageToOuter = cmykImage.DeviceTransform.Multiply(innerToPage);
+                    imageScale = _options.Scale;
+                }
+
+                for (int y = y0; y <= y1; y++)
+                {
+                    for (int x = x0; x <= x1; x++)
+                    {
+                        (byte sb, byte sg, byte sr, byte sa) = shape.GetPixelBgra(x, y);
+                        if (sa == 0)
+                        {
+                            continue;
+                        }
+
+                        float cov = sa / 255f;
+                        ColorF srcColour = solid ?? ColorF.FromRgb8(sr, sg, sb);
+                        CompositeCmyk(layer, x, y, GroupCmyk(cmykImage, imageToOuter, imageScale, pageHeight, x, y, srcColour), cov, childMode, child.Overprint, child.OverprintMode);
+                    }
+                }
+
+                for (int y = y0; y <= y1; y++)
+                {
+                    for (int x = x0; x <= x1; x++)
+                    {
+                        shape.SetPixelBgra(x, y, 0, 0, 0, 0);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _ambientMask = outerMask;
+        }
+    }
+
+    // 3.37.0 (overprint cp43, D-463): a page that uses overprint is composited in
+    // a CMYK accumulation buffer so overprint preserves backdrop colorants
+    // page-wide (PDF §8.6.3), then converted to RGB once and blended over the
+    // background. Engaged only when the page sets overprint; otherwise the
+    // ordinary RGB page path runs and output is byte-identical. Past the group-
+    // layer caps it falls back silently to the RGB page path (overprint then not
+    // simulated), as every raster budget does.
+    private void PaintPageInCmyk(PageDisplayList list, PixelBuffer buffer, double pageHeight, Transform outer)
+    {
+        int width = buffer.Width;
+        int height = buffer.Height;
+        if ((long)width * height > MaxGroupLayerPixels || _groupLayerDepth >= MaxGroupLayerDepth)
+        {
+            PaintDisplayList(list, buffer, pageHeight, outer);
+            return;
+        }
+
+        PdfWorkScope.ChargeMemory((long)width * height * CmykBuffer.BytesPerPixel);
+        CmykBuffer layer = new CmykBuffer(width, height);
+        _groupLayerDepth++;
+        CompositeOpsIntoCmyk(list.Ops, layer, width, height, pageHeight, outer, null);
+        _groupLayerDepth--;
+
+        for (int y = 0; y < height; y++)
+        {
+            PdfWorkScope.ThrowIfCancellationRequested();
+            for (int x = 0; x < width; x++)
+            {
+                (float c, float m, float yv, float k, float a) = layer.Get(x, y);
+                if (a <= 0f)
+                {
+                    continue;
+                }
+
+                ColorF rgb = ColorF.FromCmyk(c, m, yv, k).ToRgb();
+                buffer.BlendPixel(x, y, ColorF.FromRgb(rgb.R, rgb.G, rgb.B, a), _options.GammaCorrect);
+            }
+        }
+    }
+
+    // True when the display list, or any list it reaches, paints an op with
+    // overprint on (ExtGState /OP or /op). Mirrors UsesBlendModes' shared-list
+    // walk. Drives the page-level CMYK overprint path.
+    private static bool UsesOverprint(PageDisplayList root)
+    {
+        HashSet<PageDisplayList> visited = new HashSet<PageDisplayList>(ReferenceEqualityComparer.Instance);
+        Stack<PageDisplayList> pending = new Stack<PageDisplayList>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            PageDisplayList list = pending.Pop();
+            if (!visited.Add(list))
+            {
+                continue;
+            }
+
+            foreach (RenderOp op in list.Ops)
+            {
+                if (op.Overprint)
+                {
+                    return true;
+                }
+
+                if (op is NestedDisplayListOp nested)
+                {
+                    pending.Push(nested.Inner);
+                }
+                else if (op is TilingFillOp tiling)
+                {
+                    pending.Push(tiling.Cell);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // 3.37.0 (#68 cp39, D-460): a shape-engaged group (one painting under /AIS)
+    // composites its interior in a ShapeLayer that tracks colour, alpha AND
+    // shape separately, so the alpha-is-shape split is exact. Colour channels are
+    // RGB (3) or, for a CMYK-blend-space group, CMYK (4); the layer converts to
+    // RGB only at the boundary. Routed here for non-knockout shape-engaged groups
+    // (knockout is cp39c); past the caps it falls back silently to RGB.
+    private void PaintShapeGroup(
+        NestedDisplayListOp op, PixelBuffer buffer,
+        double pageHeight, Transform outerTransform, ClipRegion? ambientClip)
+    {
+        int width = buffer.Width;
+        int height = buffer.Height;
+        if ((long)width * height > MaxGroupLayerPixels || _groupLayerDepth >= MaxGroupLayerDepth)
+        {
+            PaintLayeredGroup(op, buffer, pageHeight, outerTransform, ambientClip);
+            return;
+        }
+
+        int channels = op.BlendSpace == GroupBlendSpace.Cmyk ? 4 : 3;
+        float[]? mask = op.SoftMask is not null
+            ? GetSoftMask(op.SoftMask, buffer, pageHeight, outerTransform)
+            : _ambientMask;
+        PdfWorkScope.ChargeMemory((long)width * height * (channels + 2));
+        ShapeLayer layer = new ShapeLayer(width, height, channels);
+        _groupLayerDepth++;
+
+        Transform innerToPage = op.CtmComposition.Multiply(outerTransform);
+        ClipRegion? parentClip = CombineClips(
+            BuildClipRegion(op.Clips, pageHeight, outerTransform), ambientClip);
+
+        PixelBuffer shape = new PixelBuffer(width, height);
+        float[] cs = new float[4];
+        float[] cb = new float[4];
+        float[] co = new float[4];
+        float[]? outerMask = _ambientMask;
+        _ambientMask = null;
+        try
+        {
+            foreach (RenderOp child in op.Inner.Ops)
+            {
+                PdfWorkScope.ThrowIfCancellationRequested();
+                PageDisplayList single = new PageDisplayList(new RenderOp[] { child }, 0, 0);
+                PaintDisplayList(single, shape, pageHeight, innerToPage, parentClip);
+                if (!Bounds(shape, out int x0, out int y0, out int x1, out int y1, out int _))
+                {
+                    continue;
+                }
+
+                ColorF? solid = UniformColor(child);
+                double q = child.Opacity <= 0.0 ? 0.0 : (child.Opacity >= 1.0 ? 1.0 : child.Opacity);
+                bool alphaIsShape = child.AlphaIsShape;
+                PdfBlendMode childMode = BlendModes.IsNonSeparable(child.BlendMode)
+                    ? PdfBlendMode.Normal
+                    : child.BlendMode;
+
+                // 3.37.0 (#68 cp40, D-461): a CMYK image child in a CMYK-space
+                // shape group deposits native CMYK ink; see GroupCmyk.
+                DrawImageOp? cmykImage = channels == 4 && solid is null && child is DrawImageOp dio && dio.Image.HasCmyk ? dio : null;
+                Transform imageToOuter = default;
+                double imageScale = 0;
+                if (cmykImage is not null)
+                {
+                    imageToOuter = cmykImage.DeviceTransform.Multiply(innerToPage);
+                    imageScale = _options.Scale;
+                }
+
+                for (int y = y0; y <= y1; y++)
+                {
+                    for (int x = x0; x <= x1; x++)
+                    {
+                        (byte sb, byte sg, byte sr, byte sa) = shape.GetPixelBgra(x, y);
+                        if (sa == 0)
+                        {
+                            continue;
+                        }
+
+                        float cov = sa / 255f;
+                        ColorF srcColour = solid ?? ColorF.FromRgb8(sr, sg, sb);
+                        if (channels == 4)
+                        {
+                            ColorF cmyk = GroupCmyk(cmykImage, imageToOuter, imageScale, pageHeight, x, y, srcColour);
+                            cs[0] = cmyk.C0;
+                            cs[1] = cmyk.C1;
+                            cs[2] = cmyk.C2;
+                            cs[3] = cmyk.C3;
+                        }
+                        else
+                        {
+                            ColorF rgb = srcColour.ToRgb();
+                            cs[0] = rgb.R;
+                            cs[1] = rgb.G;
+                            cs[2] = rgb.B;
+                        }
+
+                        float srcAlpha = cov * (float)q;
+                        float srcShape = alphaIsShape ? (cov * (float)q) : cov;
+                        CompositeShape(layer, x, y, cs, channels, srcAlpha, srcShape, childMode, cb, co);
+                    }
+                }
+
+                for (int y = y0; y <= y1; y++)
+                {
+                    for (int x = x0; x <= x1; x++)
+                    {
+                        shape.SetPixelBgra(x, y, 0, 0, 0, 0);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _ambientMask = outerMask;
+        }
+
+        float groupAlpha = (float)Math.Clamp(op.LayerAlpha, 0.0, 1.0);
+        for (int y = 0; y < height; y++)
+        {
+            PdfWorkScope.ThrowIfCancellationRequested();
+            for (int x = 0; x < width; x++)
+            {
+                layer.Get(x, y, cb, out float a, out float _);
+                if (a <= 0f)
+                {
+                    continue;
+                }
+
+                ColorF rgb = channels == 4
+                    ? ColorF.FromCmyk(cb[0], cb[1], cb[2], cb[3]).ToRgb()
+                    : ColorF.FromRgb(cb[0], cb[1], cb[2]);
+                ColorF src = ColorF.FromRgb(rgb.R, rgb.G, rgb.B, a * groupAlpha);
+                WriteBlended(buffer, x, y, src, op.BlendMode, mask, width);
+            }
+        }
+
+        _groupLayerDepth--;
+    }
+
+    // One object composited into a shape layer with the full separable-blend
+    // compositing formula (PDF 32000-1:2008 §11.3.6-7): alpha and shape union
+    // independently, colour weighted by alpha. cb/co are per-call scratch.
+    private static void CompositeShape(
+        ShapeLayer layer, int x, int y, float[] cs, int channels,
+        float srcAlpha, float srcShape, PdfBlendMode mode, float[] cb, float[] co)
+    {
+        if (srcAlpha <= 0f && srcShape <= 0f)
+        {
+            return;
+        }
+
+        layer.Get(x, y, cb, out float backA, out float backShape);
+        float outA = srcAlpha + (backA * (1f - srcAlpha));
+        float outShape = srcShape + (backShape * (1f - srcShape));
+        if (outA <= 0f)
+        {
+            layer.Set(x, y, cs, 0f, outShape);
+            return;
+        }
+
+        for (int c = 0; c < channels; c++)
+        {
+            double blended = mode == PdfBlendMode.Normal ? cs[c] : BlendModes.Blend(mode, cb[c], cs[c]);
+            double num =
+                ((1.0 - backA) * srcAlpha * cs[c])
+                + (backA * srcAlpha * blended)
+                + ((1.0 - srcAlpha) * backA * cb[c]);
+            co[c] = (float)(num / outA);
+        }
+
+        layer.Set(x, y, co, outA, outShape);
+    }
+
+    // 3.37.0 (#68 cp39c, D-460): an isolated knockout group through the shape
+    // channel. Each element composites over the group's initial (transparent)
+    // backdrop, and its SHAPE — not its alpha — decides how much it replaces of
+    // the elements before it (PDF 32000-1:2008 §11.4.6). Colour channels are RGB
+    // (3) or CMYK (4); the layer converts to RGB at the boundary. Past the caps
+    // it falls back silently to the ordinary RGB knockout path.
+    private void PaintShapeKnockoutGroup(
+        NestedDisplayListOp op, PixelBuffer buffer,
+        double pageHeight, Transform outerTransform, ClipRegion? ambientClip)
+    {
+        int width = buffer.Width;
+        int height = buffer.Height;
+        if ((long)width * height > MaxGroupLayerPixels || _groupLayerDepth >= MaxGroupLayerDepth)
+        {
+            PaintLayeredGroup(op, buffer, pageHeight, outerTransform, ambientClip);
+            return;
+        }
+
+        int channels = op.BlendSpace == GroupBlendSpace.Cmyk ? 4 : 3;
+        float[]? mask = op.SoftMask is not null
+            ? GetSoftMask(op.SoftMask, buffer, pageHeight, outerTransform)
+            : _ambientMask;
+        PdfWorkScope.ChargeMemory((long)width * height * (channels + 2));
+        ShapeLayer layer = new ShapeLayer(width, height, channels);
+        _groupLayerDepth++;
+
+        Transform innerToPage = op.CtmComposition.Multiply(outerTransform);
+        ClipRegion? parentClip = CombineClips(
+            BuildClipRegion(op.Clips, pageHeight, outerTransform), ambientClip);
+
+        PixelBuffer shape = new PixelBuffer(width, height);
+        float[] cs = new float[4];
+        float[] cb = new float[4];
+        float[] co = new float[4];
+        float[]? outerMask = _ambientMask;
+        _ambientMask = null;
+        try
+        {
+            foreach (RenderOp child in op.Inner.Ops)
+            {
+                PdfWorkScope.ThrowIfCancellationRequested();
+                PageDisplayList single = new PageDisplayList(new RenderOp[] { child }, 0, 0);
+                PaintDisplayList(single, shape, pageHeight, innerToPage, parentClip);
+                if (!Bounds(shape, out int x0, out int y0, out int x1, out int y1, out int _))
+                {
+                    continue;
+                }
+
+                ColorF? solid = UniformColor(child);
+                double q = child.Opacity <= 0.0 ? 0.0 : (child.Opacity >= 1.0 ? 1.0 : child.Opacity);
+                bool alphaIsShape = child.AlphaIsShape;
+
+                // 3.37.0 (#68 cp40, D-461): a CMYK image child in a CMYK-space
+                // knockout group deposits native CMYK ink; see GroupCmyk.
+                DrawImageOp? cmykImage = channels == 4 && solid is null && child is DrawImageOp dio && dio.Image.HasCmyk ? dio : null;
+                Transform imageToOuter = default;
+                double imageScale = 0;
+                if (cmykImage is not null)
+                {
+                    imageToOuter = cmykImage.DeviceTransform.Multiply(innerToPage);
+                    imageScale = _options.Scale;
+                }
+
+                for (int y = y0; y <= y1; y++)
+                {
+                    for (int x = x0; x <= x1; x++)
+                    {
+                        (byte sb, byte sg, byte sr, byte sa) = shape.GetPixelBgra(x, y);
+                        if (sa == 0)
+                        {
+                            continue;
+                        }
+
+                        float cov = sa / 255f;
+                        ColorF srcColour = solid ?? ColorF.FromRgb8(sr, sg, sb);
+                        if (channels == 4)
+                        {
+                            ColorF cmyk = GroupCmyk(cmykImage, imageToOuter, imageScale, pageHeight, x, y, srcColour);
+                            cs[0] = cmyk.C0;
+                            cs[1] = cmyk.C1;
+                            cs[2] = cmyk.C2;
+                            cs[3] = cmyk.C3;
+                        }
+                        else
+                        {
+                            ColorF rgb = srcColour.ToRgb();
+                            cs[0] = rgb.R;
+                            cs[1] = rgb.G;
+                            cs[2] = rgb.B;
+                        }
+
+                        float srcAlpha = cov * (float)q;
+                        float srcShape = alphaIsShape ? (cov * (float)q) : cov;
+                        KnockoutShape(layer, x, y, cs, channels, srcAlpha, srcShape, cb, co);
+                    }
+                }
+
+                for (int y = y0; y <= y1; y++)
+                {
+                    for (int x = x0; x <= x1; x++)
+                    {
+                        shape.SetPixelBgra(x, y, 0, 0, 0, 0);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _ambientMask = outerMask;
+        }
+
+        float groupAlpha = (float)Math.Clamp(op.LayerAlpha, 0.0, 1.0);
+        for (int y = 0; y < height; y++)
+        {
+            PdfWorkScope.ThrowIfCancellationRequested();
+            for (int x = 0; x < width; x++)
+            {
+                layer.Get(x, y, cb, out float a, out float _);
+                if (a <= 0f)
+                {
+                    continue;
+                }
+
+                ColorF rgb = channels == 4
+                    ? ColorF.FromCmyk(cb[0], cb[1], cb[2], cb[3]).ToRgb()
+                    : ColorF.FromRgb(cb[0], cb[1], cb[2]);
+                ColorF src = ColorF.FromRgb(rgb.R, rgb.G, rgb.B, a * groupAlpha);
+                WriteBlended(buffer, x, y, src, op.BlendMode, mask, width);
+            }
+        }
+
+        _groupLayerDepth--;
+    }
+
+    // One element of an isolated knockout group composited over the transparent
+    // initial backdrop: it REPLACES the accumulation by its shape (PDF §11.4.6).
+    // alpha = srcShape-weighted union; colour weighted by alpha. No blend against
+    // the (empty) backdrop. cb/co are per-call scratch.
+    private static void KnockoutShape(
+        ShapeLayer layer, int x, int y, float[] cs, int channels,
+        float srcAlpha, float srcShape, float[] cb, float[] co)
+    {
+        layer.Get(x, y, cb, out float backA, out float backShape);
+        float keep = 1f - srcShape;
+        float outA = srcAlpha + (backA * keep);
+        float outShape = srcShape + (backShape * keep);
+        if (outA <= 0f)
+        {
+            layer.Set(x, y, cs, 0f, outShape);
+            return;
+        }
+
+        for (int c = 0; c < channels; c++)
+        {
+            co[c] = (float)(((cs[c] * srcAlpha) + (cb[c] * backA * keep)) / outA);
+        }
+
+        layer.Set(x, y, co, outA, outShape);
+    }
+
+    // The uniform colour of a solid-colour interior object (fill, stroke or
+    // glyph), or null for an object whose colour varies per pixel (image,
+    // shading, pattern or nested group), which is deposited from its rendered
+    // pixels instead.
+    private static ColorF? UniformColor(RenderOp op) => op switch
+    {
+        FillPathOp f => f.Color,
+        StrokePathOp s => s.Style.Color,
+        DrawGlyphOp g => g.Color,
+        _ => (ColorF?)null,
+    };
+
+    // 3.37.0 (#68 cp40, D-461): the native CMYK ink to deposit for a covered
+    // pixel of a CMYK-group child. A CMYK image child samples its native CMYK
+    // through the same device->image geometry CompositeImage / CompositeImageAffine
+    // use, so the colour aligns with the coverage the scratch render produced; any
+    // other child (or a pixel that maps outside the image) falls back to the
+    // RGB-rounded colour converted to CMYK, exactly as before cp40.
+    private static ColorF GroupCmyk(
+        DrawImageOp? cmykImage, Transform imageToOuter, double imageScale, double pageHeight, int x, int y, ColorF fallback)
+    {
+        if (cmykImage is not null
+            && TryImageCmyk(cmykImage.Image, imageToOuter, imageScale, pageHeight, x, y, out float c, out float m, out float yv, out float k))
+        {
+            return ColorF.FromCmyk(c, m, yv, k);
+        }
+
+        return fallback.ToCmyk();
+    }
+
+    // Native CMYK sample of a CMYK image at device pixel (px, py), mapped back
+    // through the image's placement exactly as CompositeImage (axis-aligned) and
+    // CompositeImageAffine (general matrix) map it, nearest-neighbour: the exact
+    // source ink at the pixel centre (edge anti-aliasing is carried by the
+    // scratch-render coverage, not re-done here). Returns false when the pixel
+    // falls outside the image's unit square or the frame carries no native CMYK.
+    private static bool TryImageCmyk(
+        ImageFrame frame, Transform imageToOuter, double scale, double pageHeight, int px, int py,
+        out float c, out float m, out float yv, out float k)
+    {
+        c = 0f;
+        m = 0f;
+        yv = 0f;
+        k = 0f;
+        int fw = frame.Width;
+        int fh = frame.Height;
+        if (fw <= 0 || fh <= 0 || !frame.HasCmyk)
+        {
+            return false;
+        }
+
+        int srcX;
+        int srcY;
+        double a = imageToOuter.A;
+        double b = imageToOuter.B;
+        double cc = imageToOuter.C;
+        double d = imageToOuter.D;
+        if (b != 0 || cc != 0 || !(a > 0) || !(d > 0))
+        {
+            double det = (a * d) - (b * cc);
+            if (Math.Abs(det) < 1e-12)
+            {
+                return false;
+            }
+
+            double ia = d / det;
+            double ib = -b / det;
+            double ic = -cc / det;
+            double id = a / det;
+            double pageX = ((px + 0.5) / scale) - imageToOuter.E;
+            double pageY = pageHeight - ((py + 0.5) / scale) - imageToOuter.F;
+            double u = (ia * pageX) + (ic * pageY);
+            double v = (ib * pageX) + (id * pageY);
+            if (u < 0 || u >= 1 || v <= 0 || v > 1)
+            {
+                return false;
+            }
+
+            srcX = Math.Min(fw - 1, (int)(u * fw));
+            srcY = Math.Min(fh - 1, (int)((1 - v) * fh));
+        }
+        else
+        {
+            double destX = imageToOuter.E * scale;
+            double destW = a * scale;
+            double destH = Math.Abs(d) * scale;
+            double top = ((pageHeight - imageToOuter.F) * scale) - destH;
+            if (destW <= 0 || destH <= 0)
+            {
+                return false;
+            }
+
+            double fracX = (px - destX) / destW;
+            double fracY = (py - top) / destH;
+            if (fracX < 0 || fracX >= 1 || fracY < 0 || fracY >= 1)
+            {
+                return false;
+            }
+
+            srcX = Math.Max(0, Math.Min(fw - 1, (int)(fracX * fw)));
+            srcY = Math.Max(0, Math.Min(fh - 1, (int)(fracY * fh)));
+        }
+
+        (byte cb, byte mb, byte yb, byte kb) = frame.GetCmyk(srcX, srcY);
+        c = cb / 255f;
+        m = mb / 255f;
+        yv = yb / 255f;
+        k = kb / 255f;
+        return true;
+    }
+
+    // Composites a source CMYK colour with coverage srcAlpha over one CMYK layer
+    // pixel, applying the separable blend mode per channel against the backdrop
+    // before the source-over (PDF 32000-1:2008 §11.3.5-6).
+    private static void CompositeCmyk(
+        CmykBuffer layer, int x, int y, ColorF src, float srcAlpha, PdfBlendMode mode,
+        bool overprint = false, int overprintMode = 0)
+    {
+        if (srcAlpha <= 0f)
+        {
+            return;
+        }
+
+        (float bc, float bm, float by, float bk, float ba) = layer.Get(x, y);
+        float outA = srcAlpha + (ba * (1f - srcAlpha));
+        if (outA <= 0f)
+        {
+            layer.Set(x, y, 0f, 0f, 0f, 0f, 0f);
+            return;
+        }
+
+        // Overprint (PDF §8.6.3, §8.6.3.2): a colorant the source does not paint is
+        // left at the backdrop value instead of being composited. OPM 1 ("nonzero
+        // overprint") leaves a colorant whose source value is 0; OPM 0 paints every
+        // colorant of a DeviceCMYK source (so overprint then has no effect).
+        float oc = LeavesBackdrop(overprint, overprintMode, src.C0) ? bc : CompositeCmykChannel(src.C0, bc, srcAlpha, ba, outA, mode);
+        float om = LeavesBackdrop(overprint, overprintMode, src.C1) ? bm : CompositeCmykChannel(src.C1, bm, srcAlpha, ba, outA, mode);
+        float oy = LeavesBackdrop(overprint, overprintMode, src.C2) ? by : CompositeCmykChannel(src.C2, by, srcAlpha, ba, outA, mode);
+        float ok = LeavesBackdrop(overprint, overprintMode, src.C3) ? bk : CompositeCmykChannel(src.C3, bk, srcAlpha, ba, outA, mode);
+        layer.Set(x, y, oc, om, oy, ok, outA);
+    }
+
+    // True when overprint leaves this colorant at the backdrop value: overprint on,
+    // overprint mode 1, and the source colorant is zero (PDF §8.6.3.2).
+    private static bool LeavesBackdrop(bool overprint, int overprintMode, float sourceValue)
+    {
+        return overprint && overprintMode == 1 && sourceValue == 0f;
+    }
+
+    // One colour channel of the general compositing formula (PDF §11.3.6):
+    // Co·αo = (1-αb)·αs·Cs + αb·αs·B(Cb,Cs) + (1-αs)·αb·Cb, with B the separable
+    // blend mode applied to the backdrop and source channel values directly.
+    private static float CompositeCmykChannel(
+        float cs, float cb, float srcA, float backA, float outA, PdfBlendMode mode)
+    {
+        double blended = mode == PdfBlendMode.Normal ? cs : BlendModes.Blend(mode, cb, cs);
+        double num =
+            ((1.0 - backA) * srcA * cs)
+            + (backA * srcA * blended)
+            + ((1.0 - srcA) * backA * cb);
+        return (float)(num / outA);
     }
 
     // The objects of a knockout group, one at a time: each is drawn alone
@@ -1879,6 +2653,234 @@ public sealed class PageRasterizer
                 }
             }
         }
+    }
+
+    // 3.37.0 (shadings cp44, D-463): paints a Type 1 (function-based) shading.
+    // Each covered device pixel is mapped device → page → shading domain; when it
+    // falls inside /Domain, its colour is evaluated from the shading's /Function
+    // and converted to RGB. Mirrors PaintShadeOp's clip walk and deposit.
+    private void PaintFunctionShadeOp(
+        FunctionShadeOp op, PixelBuffer buffer,
+        double pageHeight, Transform outerTransform, ClipRegion? ambientClip)
+    {
+        ClipRegion? clip = CombineClips(BuildClipRegion(op.Clips, pageHeight, outerTransform), ambientClip);
+        if (clip is not null && clip.IsEmpty)
+        {
+            return;
+        }
+
+        float[]? smask = MaskFor(op, buffer, pageHeight, outerTransform);
+        int smW = buffer.Width;
+        float alpha = (float)Math.Clamp(op.Alpha, 0.0, 1.0);
+        if (alpha <= 0f)
+        {
+            return;
+        }
+
+        double scale = _options.Scale;
+        Transform inverseOuter;
+        Transform toDomain;
+        try
+        {
+            inverseOuter = outerTransform.Invert();
+            toDomain = op.DomainToPage.Invert();
+        }
+        catch (InvalidOperationException)
+        {
+            // Degenerate composition or domain matrix — nothing to paint.
+            return;
+        }
+
+        double minX = Math.Min(op.Domain[0], op.Domain[1]);
+        double maxX = Math.Max(op.Domain[0], op.Domain[1]);
+        double minY = Math.Min(op.Domain[2], op.Domain[3]);
+        double maxY = Math.Max(op.Domain[2], op.Domain[3]);
+        double[] input = new double[2];
+
+        for (int py = 0; py < buffer.Height; py++)
+        {
+            PdfWorkScope.ThrowIfCancellationRequested();
+            List<(double Start, double End)>? allowed = clip?.AllowedIntervals(py + 0.5);
+            if (allowed is not null && allowed.Count == 0)
+            {
+                continue;
+            }
+
+            for (int px = 0; px < buffer.Width; px++)
+            {
+                if (allowed is not null && !InAnyInterval(allowed, px + 0.5))
+                {
+                    continue;
+                }
+
+                double outerX = (px + 0.5) / scale;
+                double outerY = pageHeight - ((py + 0.5) / scale);
+                PointF page = inverseOuter.TransformPoint(new PointF(outerX, outerY));
+                PointF d = toDomain.TransformPoint(page);
+                if (d.X < minX || d.X > maxX || d.Y < minY || d.Y > maxY)
+                {
+                    continue;
+                }
+
+                input[0] = d.X;
+                input[1] = d.Y;
+                ColorF color = FunctionColor(op, op.Function.Evaluate(input));
+                if (op.BlendMode == PdfBlendMode.Normal && smask is null && alpha >= 1f)
+                {
+                    buffer.SetPixelBgra(px, py, ToByte(color.B), ToByte(color.G), ToByte(color.R), 255);
+                }
+                else
+                {
+                    WriteBlended(
+                        buffer, px, py,
+                        ColorF.FromRgb(color.R, color.G, color.B, alpha), op.BlendMode, smask, smW);
+                }
+            }
+        }
+    }
+
+    // Converts a function-based shading's colour components to RGB: through the
+    // resolved colour space when present, else by component count (1 gray,
+    // 4 CMYK, otherwise the first three as RGB).
+    private static ColorF FunctionColor(FunctionShadeOp op, double[] components)
+    {
+        // #61: a DeviceCMYK/ICC-CMYK function shading converts through its ICC
+        // converter (own profile or the document output intent) when present.
+        if (op.CmykConverter is not null)
+        {
+            double[] converted = op.CmykConverter.ToRgb(components);
+            return ColorF.FromRgb(
+                (float)(converted.Length > 0 ? converted[0] : 0.0),
+                (float)(converted.Length > 1 ? converted[1] : 0.0),
+                (float)(converted.Length > 2 ? converted[2] : 0.0));
+        }
+
+        if (op.ColorSpace is not null)
+        {
+            double[] rgb = op.ColorSpace.ToRgb(components);
+            return ColorF.FromRgb(
+                (float)(rgb.Length > 0 ? rgb[0] : 0.0),
+                (float)(rgb.Length > 1 ? rgb[1] : 0.0),
+                (float)(rgb.Length > 2 ? rgb[2] : 0.0));
+        }
+
+        if (op.ComponentCount == 1 && components.Length >= 1)
+        {
+            float g = (float)components[0];
+            return ColorF.FromRgb(g, g, g);
+        }
+
+        if (op.ComponentCount == 4 && components.Length >= 4)
+        {
+            return ColorF.FromCmyk(
+                (float)components[0], (float)components[1], (float)components[2], (float)components[3]).ToRgb();
+        }
+
+        return ColorF.FromRgb(
+            (float)(components.Length > 0 ? components[0] : 0.0),
+            (float)(components.Length > 1 ? components[1] : 0.0),
+            (float)(components.Length > 2 ? components[2] : 0.0));
+    }
+
+    // 3.37.0 (shadings cp45, D-464): paints a Gouraud triangle mesh shading. Each
+    // triangle's page-space vertices map to device space and its interior is filled
+    // by barycentric interpolation of the vertex colours, within the active clip.
+    private void PaintMeshShadeOp(
+        MeshShadeOp op, PixelBuffer buffer,
+        double pageHeight, Transform outerTransform, ClipRegion? ambientClip)
+    {
+        if (op.Triangles.Count == 0)
+        {
+            return;
+        }
+
+        ClipRegion? clip = CombineClips(BuildClipRegion(op.Clips, pageHeight, outerTransform), ambientClip);
+        if (clip is not null && clip.IsEmpty)
+        {
+            return;
+        }
+
+        float[]? smask = MaskFor(op, buffer, pageHeight, outerTransform);
+        int smW = buffer.Width;
+        float alpha = (float)Math.Clamp(op.Alpha, 0.0, 1.0);
+        if (alpha <= 0f)
+        {
+            return;
+        }
+
+        double scale = _options.Scale;
+        foreach (MeshShadeOp.MeshTriangle tri in op.Triangles)
+        {
+            PaintMeshTriangle(tri, buffer, pageHeight, outerTransform, scale, clip, smask, smW, alpha, op.BlendMode);
+        }
+    }
+
+    private void PaintMeshTriangle(
+        MeshShadeOp.MeshTriangle tri, PixelBuffer buffer, double pageHeight, Transform outerTransform,
+        double scale, ClipRegion? clip, float[]? smask, int smW, float alpha, PdfBlendMode mode)
+    {
+        (double x0, double y0) = MeshToDevice(tri.A, outerTransform, pageHeight, scale);
+        (double x1, double y1) = MeshToDevice(tri.B, outerTransform, pageHeight, scale);
+        (double x2, double y2) = MeshToDevice(tri.C, outerTransform, pageHeight, scale);
+        double den = ((y1 - y2) * (x0 - x2)) + ((x2 - x1) * (y0 - y2));
+        if (Math.Abs(den) < 1e-9)
+        {
+            return;
+        }
+
+        int minPy = Math.Max(0, (int)Math.Floor(Math.Min(y0, Math.Min(y1, y2))));
+        int maxPy = Math.Min(buffer.Height - 1, (int)Math.Ceiling(Math.Max(y0, Math.Max(y1, y2))));
+        int minPx = Math.Max(0, (int)Math.Floor(Math.Min(x0, Math.Min(x1, x2))));
+        int maxPx = Math.Min(buffer.Width - 1, (int)Math.Ceiling(Math.Max(x0, Math.Max(x1, x2))));
+        ColorF cA = tri.A.Color;
+        ColorF cB = tri.B.Color;
+        ColorF cC = tri.C.Color;
+        for (int py = minPy; py <= maxPy; py++)
+        {
+            PdfWorkScope.ThrowIfCancellationRequested();
+            List<(double Start, double End)>? allowed = clip?.AllowedIntervals(py + 0.5);
+            if (allowed is not null && allowed.Count == 0)
+            {
+                continue;
+            }
+
+            double fy = py + 0.5;
+            for (int px = minPx; px <= maxPx; px++)
+            {
+                if (allowed is not null && !InAnyInterval(allowed, px + 0.5))
+                {
+                    continue;
+                }
+
+                double fx = px + 0.5;
+                double a = (((y1 - y2) * (fx - x2)) + ((x2 - x1) * (fy - y2))) / den;
+                double b = (((y2 - y0) * (fx - x2)) + ((x0 - x2) * (fy - y2))) / den;
+                double c = 1.0 - a - b;
+                if (a < -0.001 || b < -0.001 || c < -0.001)
+                {
+                    continue;
+                }
+
+                float r = (float)((a * cA.R) + (b * cB.R) + (c * cC.R));
+                float g = (float)((a * cA.G) + (b * cB.G) + (c * cC.G));
+                float bl = (float)((a * cA.B) + (b * cB.B) + (c * cC.B));
+                if (mode == PdfBlendMode.Normal && smask is null && alpha >= 1f)
+                {
+                    buffer.SetPixelBgra(px, py, ToByte(bl), ToByte(g), ToByte(r), 255);
+                }
+                else
+                {
+                    WriteBlended(buffer, px, py, ColorF.FromRgb(r, g, bl, alpha), mode, smask, smW);
+                }
+            }
+        }
+    }
+
+    private static (double X, double Y) MeshToDevice(
+        MeshShadeOp.Vertex v, Transform outerTransform, double pageHeight, double scale)
+    {
+        PointF outer = outerTransform.TransformPoint(new PointF(v.X, v.Y));
+        return (outer.X * scale, (pageHeight - outer.Y) * scale);
     }
 
     private static bool TryAxialParameter(

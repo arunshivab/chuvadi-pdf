@@ -17,14 +17,29 @@ namespace Chuvadi.Pdf.Content;
 
 /// <summary>
 /// An axial (Type 2) or radial (Type 3) shading (PDF 32000-1:2008 §8.7.4.5).
-/// Use <see cref="Parse"/> to build one from a shading dictionary, then read
+/// Use <see cref="Parse(Chuvadi.Pdf.Primitives.PdfPrimitive, Chuvadi.Pdf.Objects.PdfObjectStore)"/> to build one from a shading dictionary, then read
 /// <see cref="Coords"/> for geometry and <see cref="EvaluateRgb"/> for the
 /// colour at a normalised position along the axis.
 /// </summary>
 public sealed class PdfShading
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static PdfShading Parse(PdfPrimitive shading, PdfObjectStore objects) => Parse(shading, objects, null);
+
     private readonly PdfFunction _function;
     private readonly int _componentCount;
+
+    // 3.37.0 (#61): the colour space through which a 4-component (CMYK) stop
+    // colour is converted — the shading's own ICCBased /N 4 profile, or the
+    // document CMYK output intent for a DeviceCMYK shading. Null for the naive
+    // path (non-CMYK shadings, or CMYK with no profile).
+    private readonly ResolvedColorSpace? _cmykConverter;
+
+    // H-6 (D-490): the shading's resolved colour space, so Separation, DeviceN,
+    // Lab, CalGray and CalRGB stops convert through it rather than by component
+    // count.
+    private readonly ResolvedColorSpace? _resolvedColorSpace;
 
     private PdfShading(
         int shadingType,
@@ -34,7 +49,9 @@ public sealed class PdfShading
         bool extendStart,
         bool extendEnd,
         PdfFunction function,
-        PdfPrimitive? colorSpace)
+        PdfPrimitive? colorSpace,
+        ResolvedColorSpace? cmykConverter,
+        ResolvedColorSpace? resolvedColorSpace)
     {
         ShadingType = shadingType;
         Coords = coords;
@@ -45,6 +62,8 @@ public sealed class PdfShading
         _function = function;
         _componentCount = function.OutputCount;
         ColorSpace = colorSpace;
+        _cmykConverter = cmykConverter;
+        _resolvedColorSpace = resolvedColorSpace;
     }
 
     /// <summary>The shading type: 2 (axial) or 3 (radial).</summary>
@@ -89,11 +108,16 @@ public sealed class PdfShading
     /// </summary>
     /// <param name="shading">The shading object or reference.</param>
     /// <param name="objects">The object store for resolving references.</param>
+    /// <param name="cmykOutputIntent">
+    /// The document's CMYK output-intent space, used to convert a DeviceCMYK
+    /// shading's stop colours through a profile (3.37.0, #61); null keeps the naive
+    /// path. An ICCBased /N 4 shading always converts through its own profile.
+    /// </param>
     /// <returns>The parsed shading.</returns>
     /// <exception cref="ContentException">
     /// Thrown for an unsupported shading type or a malformed dictionary.
     /// </exception>
-    public static PdfShading Parse(PdfPrimitive shading, PdfObjectStore objects)
+    public static PdfShading Parse(PdfPrimitive shading, PdfObjectStore objects, ResolvedColorSpace? cmykOutputIntent = null)
     {
         ArgumentNullException.ThrowIfNull(shading);
         ArgumentNullException.ThrowIfNull(objects);
@@ -158,8 +182,14 @@ public sealed class PdfShading
             ? objects.Resolve(cs)
             : null;
 
+        // #61: pick the CMYK→RGB converter for 4-component stop colours — the
+        // shading's own ICCBased /N 4 profile, or the document output intent for a
+        // DeviceCMYK shading; null (naive) otherwise.
+        ResolvedColorSpace? resolvedColorSpace = colorSpace is not null ? ResolvedColorSpace.Parse(colorSpace, objects) : null;
+        ResolvedColorSpace? cmykConverter = ResolvedColorSpace.CmykConverter(resolvedColorSpace, cmykOutputIntent);
+
         return new PdfShading(
-            shadingType, coords, domainStart, domainEnd, extendStart, extendEnd, function, colorSpace);
+            shadingType, coords, domainStart, domainEnd, extendStart, extendEnd, function, colorSpace, cmykConverter, resolvedColorSpace);
     }
 
     /// <summary>
@@ -208,6 +238,26 @@ public sealed class PdfShading
         ArgumentNullException.ThrowIfNull(components);
 
         int n = _componentCount;
+
+        // H-6 (D-490): Separation, DeviceN, Lab, CalGray and CalRGB stops convert
+        // through the shading's actual colour space (its tint transform or CIE
+        // conversion), not by component count — a red spot-colour gradient was
+        // rendered as an inverted gray ramp. Device and ICC spaces keep the
+        // fast/output-intent-aware paths below.
+        if (_resolvedColorSpace is ResolvedColorSpace space
+            && space.Kind is ResolvedColorSpace.Family.Separation
+                or ResolvedColorSpace.Family.DeviceN
+                or ResolvedColorSpace.Family.Lab
+                or ResolvedColorSpace.Family.CalGray
+                or ResolvedColorSpace.Family.CalRgb)
+        {
+            double[] rgb = space.ToRgb(components);
+            if (rgb.Length >= 3)
+            {
+                return (Clamp01(rgb[0]), Clamp01(rgb[1]), Clamp01(rgb[2]));
+            }
+        }
+
         if (n == 1 && components.Length >= 1)
         {
             double g = Clamp01(components[0]);
@@ -221,8 +271,20 @@ public sealed class PdfShading
 
         if (n == 4 && components.Length >= 4)
         {
-            // Standard naive CMYK -> RGB (components in [0,1]). Both render sinks
-            // call this same path, so stop colours stay consistent between them.
+            // #61: convert through the ICC CMYK converter (the shading's own
+            // ICCBased profile, or the document CMYK output intent) when present,
+            // so CMYK stop colours match CMYK images and fills. Both render sinks
+            // call this same path, so they stay consistent.
+            if (_cmykConverter is not null)
+            {
+                double[] rgb = _cmykConverter.ToRgb(components);
+                if (rgb.Length >= 3)
+                {
+                    return (rgb[0], rgb[1], rgb[2]);
+                }
+            }
+
+            // Standard naive CMYK -> RGB (components in [0,1]).
             double c = Clamp01(components[0]);
             double m = Clamp01(components[1]);
             double y = Clamp01(components[2]);

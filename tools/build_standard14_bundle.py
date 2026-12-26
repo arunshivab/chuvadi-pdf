@@ -75,16 +75,35 @@ CMD_CUBIC = 2
 CMD_QUAD = 3
 CMD_CLOSE = 4
 
-def build_code_map(font):
-    """Map PDF character codes (0x20..0xFF) to glyph names.
+# Unicode codepoints above 0xFF that the PDF standard encodings and common
+# /Differences arrays name, so the bundle must carry their outlines even though
+# they fall outside the 0x20..0xFF byte range (D-450 #63). The runtime decodes a
+# ligature code (StandardEncoding 0xAE="fi"/0xAF="fl", MacRomanEncoding
+# 0xDE/0xDF, or a Differences /ff //ffi //ffl entry) to its Unicode scalar and
+# looks the outline up by that scalar; before this, the five f-ligatures
+# U+FB00..U+FB04 were absent and drew blank. The bundle is keyed by Unicode
+# scalar, so each entry's char_code IS the scalar (e.g. 0xFB01 for "fi").
+EXTRA_CODEPOINTS = [
+    0xFB00,  # ff
+    0xFB01,  # fi
+    0xFB02,  # fl
+    0xFB03,  # ffi
+    0xFB04,  # ffl
+]
 
-    Text fonts expose a Unicode cmap (getBestCmap). Symbol-encoded fonts
-    (Symbol, ZapfDingbats) have no Unicode cmap; their (3, 0) symbol subtable
-    maps code 0xF000+cc, so a PDF byte code cc resolves through 0xF000+cc.
+def build_code_map(font):
+    """Map glyph char codes (Unicode scalars) to glyph names.
+
+    Text fonts expose a Unicode cmap (getBestCmap): the 0x20..0xFF Latin-1 range
+    plus the EXTRA_CODEPOINTS above (f-ligatures) when the font carries them.
+    Symbol-encoded fonts (Symbol, ZapfDingbats) have no Unicode cmap; their
+    (3, 0) symbol subtable maps code 0xF000+cc, so a PDF byte code cc resolves
+    through 0xF000+cc.
     """
     unicode_cmap = font.getBestCmap()
     if unicode_cmap is not None:
-        return {cc: unicode_cmap[cc] for cc in range(0x20, 0x100) if cc in unicode_cmap}
+        codepoints = list(range(0x20, 0x100)) + EXTRA_CODEPOINTS
+        return {cp: unicode_cmap[cp] for cp in codepoints if cp in unicode_cmap}
 
     # Symbol font: find a (3, 0) symbol subtable and resolve via 0xF000+cc.
     symbol = None
@@ -182,7 +201,7 @@ def build_bundle(input_dir, output_path):
         code_map = build_code_map(font)
         entries = bytearray()
         glyph_count = 0
-        for char_code in range(0x20, 0x100):
+        for char_code in sorted(code_map):
             glyph_name = code_map.get(char_code)
             if glyph_name is None:
                 continue

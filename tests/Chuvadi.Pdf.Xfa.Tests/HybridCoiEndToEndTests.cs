@@ -85,26 +85,25 @@ public sealed class HybridCoiEndToEndTests
         fields.Count(f => f.Geometry is not null).Should().BeGreaterThanOrEqualTo(10);
     }
 
+    // D-530: this COI fixture carries a real digital signature (a /ByteRange
+    // signature field plus a catalog /Perms). AnnotationFlattener rewrites and
+    // re-saves the document, which renumbers its objects and invalidates that
+    // signature, so — like every write path routed through PdfWriteGuard — it now
+    // fails closed. (AnnotationFlattener has no opt-in parameter, so a signed form
+    // cannot be flattened to static in 3.37.0; see the coordinator note — threading
+    // an opt-in through the remaining write paths is a follow-up for Arun.)
     [Fact]
-    public void FlattenProducesStaticPdfWithValues()
+    public void Flatten_OfASignedForm_FailsClosed()
     {
         using PdfDocument document = Open();
+        document.IsSigned.Should().BeTrue("the COI fixture is a signed LiveCycle form");
 
         using MemoryStream output = new MemoryStream();
-        AnnotationFlattener.Flatten(output, document);
-        output.Position = 0;
+        System.Action act = () => AnnotationFlattener.Flatten(output, document);
 
-        using PdfDocument flat = PdfDocument.Open(output);
-
-        flat.IsXfa.Should().BeFalse();
-        flat.Pages[0].HasContent.Should().BeTrue();
-
-        TextExtractor extractor = new TextExtractor(
-            flat.Objects, ExtractionStrategy.Layout);
-        string text = extractor.ExtractText(flat.Pages[0]);
-
-        text.Should().Contain("U00000XX0000XXX000000");
-        text.Should().Contain("AAAAA0000A");
+        act.Should().Throw<SignedDocumentModificationException>(
+            "flattening rewrites the file and would invalidate the signature");
+        output.Length.Should().Be(0, "a refused write produces no bytes");
     }
 
     private static PdfDocument Open()

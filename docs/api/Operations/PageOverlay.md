@@ -15,7 +15,17 @@ public static class PageOverlay
 __static__
 
 ```csharp
-static void Apply(Stream output, PdfDocument document, IEnumerable<int>? pageIndices, ColorF? background, float contentOpacity)
+static void Apply(Stream output, PdfDocument document, IEnumerable<int>? pageIndices, ColorF? background, float contentOpacity) => Apply(output, document, pageIndices, background, contentOpacity, null, false)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `Apply`
+
+__static__
+
+```csharp
+static void Apply(Stream output, PdfDocument document, IEnumerable<int>? pageIndices, ColorF? background, float contentOpacity, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false)
 ```
 
 Writes `document` to `output` with the requested pages recoloured.
@@ -26,7 +36,9 @@ Writes `document` to `output` with the requested pages recoloured.
 - `document` — The source document.
 - `pageIndices` — Zero-based indices of pages to recolour. Null recolours every page.
 - `background` — Fill colour drawn behind the page content, or null for no fill.
-- `contentOpacity` — Opacity of the existing content, 0 (fully transparent) to 1 (unchanged). <exception cref="ArgumentNullException"> Thrown when `output` or `document` is null. </exception> <exception cref="ArgumentOutOfRangeException"> Thrown when `contentOpacity` is outside [0, 1]. </exception>
+- `contentOpacity` — Opacity of the existing content, 0 (fully transparent) to 1 (unchanged).
+- `preserveEncryption` — A lock captured from an encrypted source (`PdfDocument.CaptureEncryptionLock`) to keep its encryption on the output (3.37.0, D-421); null writes the output unencrypted, as before. <exception cref="ArgumentNullException"> Thrown when `output` or `document` is null. </exception> <exception cref="ArgumentOutOfRangeException"> Thrown when `contentOpacity` is outside [0, 1]. </exception>
+- `allowSignatureInvalidation` — When `false` (the default) and the source carries a digital signature, the write is refused with a `SignedDocumentModificationException`, because rewriting the file invalidates the signature; pass `true` to rewrite anyway, reporting the voided signature through `OnWarning` (3.37.0, D-530).
 
 ---
 

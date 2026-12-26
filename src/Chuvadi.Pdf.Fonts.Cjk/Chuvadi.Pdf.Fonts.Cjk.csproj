@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Chuvadi.Pdf.Fonts.Cjk</AssemblyName>
+    <RootNamespace>Chuvadi.Pdf.Fonts.Cjk</RootNamespace>
+    <!-- A1 (D-815): held out of the 3.37.0 release. The package bundles no faces
+         yet (the subsetter tool is not in the repo and the faces are produced on a
+         dev machine; see fonts/README.md), so it would ship as a do-nothing public
+         package. The RenderOptions.CjkFallbackFont API itself ships in
+         Chuvadi.Pdf.Fonts.Rendering; consumers supply their own FallbackFont until
+         the faces are bundled, at which point this returns to IsPackable=true. The
+         project still builds and its tests still run. -->
+    <IsPackable>false</IsPackable>
+    <Description>
+      Opt-in CJK fallback faces for the Chuvadi PDF rasterizer. Bundles subset
+      Noto Sans CJK Regular faces (SIL OFL 1.1), one per Adobe ordering
+      (Adobe-Japan1/GB1/CNS1/Korea1), so non-embedded CJK text draws real glyphs
+      via Chuvadi.Pdf.Fonts.Rendering.FallbackFont. Not referenced by the core
+      packages — add a reference only when CJK fallback is wanted. Zero external
+      code dependencies.
+    </Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Subset Noto Sans CJK Regular faces, one per Adobe ordering. Produced by
+         the subsetter against the Noto Sans CJK Sans2.004 release (see
+         fonts/README.md) and committed here as ordinary git files (not LFS). An
+         empty folder embeds nothing; the API then returns null (opt-out) until the
+         subsets are added. -->
+    <EmbeddedResource Include="fonts\*.otf" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="\" Visible="true" />
+    <None Include="OFL-1.1.txt" Pack="true" PackagePath="licenses\OFL-1.1.txt" Visible="true" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Chuvadi.Pdf.Fonts.Rendering\Chuvadi.Pdf.Fonts.Rendering.csproj" />
+  </ItemGroup>
+</Project>

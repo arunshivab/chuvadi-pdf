@@ -56,6 +56,13 @@ public sealed class RedactionTextStateTests
             before.Should().Contain(g => g.Text == text && Math.Abs(g.X - x) < 0.01,
                 "survivor '{0}' at {1:F2} must not move", text, x);
         }
+
+        // D-501 §C: checking only that survivors didn't move passed even when
+        // nothing was redacted. Require that the in-box text is actually GONE
+        // and that fewer glyphs remain than before.
+        string afterText = string.Concat(after.Select(g => g.Text));
+        afterText.Should().NotContain("SECRET", "the covered glyphs must be removed");
+        after.Count.Should().BeLessThan(before.Count, "redaction must drop the covered glyphs");
     }
 
     [Fact]

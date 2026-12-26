@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>chuvadi-cjk-subset</AssemblyName>
+    <RootNamespace>Chuvadi.Pdf.Tools.CjkSubset</RootNamespace>
+    <OutputType>Exe</OutputType>
+    <Description>
+      Subsets a CFF-based OpenType font (such as the Noto CJK faces) to the glyphs
+      a given set of characters needs, using Chuvadi's own CFF subsetter, and emits a
+      standalone OpenType (OTTO) font with a synthesised Unicode cmap. No third-party
+      font tooling.
+    </Description>
+    <IsPackable>false</IsPackable>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Authoring\Chuvadi.Pdf.Authoring.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Fonts.Rendering\Chuvadi.Pdf.Fonts.Rendering.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Chuvadi.Pdf.Tools.CjkSubset.Tests" />
+  </ItemGroup>
+
+</Project>

@@ -20,12 +20,14 @@
     <Project Path="src/Chuvadi.Cryptography/Chuvadi.Cryptography.csproj" />
     <Project Path="src/Chuvadi.Pdf.Annotations/Chuvadi.Pdf.Annotations.csproj" />
     <Project Path="src/Chuvadi.Pdf.Authoring/Chuvadi.Pdf.Authoring.csproj" />
+    <Project Path="src/Chuvadi.Pdf.Codecs.Jpeg2000/Chuvadi.Pdf.Codecs.Jpeg2000.csproj" />
     <Project Path="src/Chuvadi.Pdf.Color/Chuvadi.Pdf.Color.csproj" />
     <Project Path="src/Chuvadi.Pdf.Content/Chuvadi.Pdf.Content.csproj" />
     <Project Path="src/Chuvadi.Pdf.Documents/Chuvadi.Pdf.Documents.csproj" />
     <Project Path="src/Chuvadi.Pdf.Encryption/Chuvadi.Pdf.Encryption.csproj" />
     <Project Path="src/Chuvadi.Pdf.Filters/Chuvadi.Pdf.Filters.csproj" />
     <Project Path="src/Chuvadi.Pdf.Fonts.Bundled/Chuvadi.Pdf.Fonts.Bundled.csproj" />
+    <Project Path="src/Chuvadi.Pdf.Fonts.Cjk/Chuvadi.Pdf.Fonts.Cjk.csproj" />
     <Project Path="src/Chuvadi.Pdf.Fonts.Rendering/Chuvadi.Pdf.Fonts.Rendering.csproj" />
     <Project Path="src/Chuvadi.Pdf.Fonts.Woff2/Chuvadi.Pdf.Fonts.Woff2.csproj" />
     <Project Path="src/Chuvadi.Pdf.Text.Shaping/Chuvadi.Pdf.Text.Shaping.csproj" />
@@ -56,11 +58,15 @@
     <Project Path="tests/Chuvadi.Cryptography.Tests/Chuvadi.Cryptography.Tests.csproj" />
     <Project Path="tests/Chuvadi.Pdf.Annotations.Tests/Chuvadi.Pdf.Annotations.Tests.csproj" />
     <Project Path="tests/Chuvadi.Pdf.Authoring.Tests/Chuvadi.Pdf.Authoring.Tests.csproj" />
+    <Project Path="tests/Chuvadi.Pdf.BinaryCompat.Tests/Chuvadi.Pdf.BinaryCompat.Tests.csproj" />
     <Project Path="tests/Chuvadi.Pdf.Cli.Tests/Chuvadi.Pdf.Cli.Tests.csproj" />
+    <Project Path="tests/Chuvadi.Pdf.Codecs.Jpeg2000.Tests/Chuvadi.Pdf.Codecs.Jpeg2000.Tests.csproj" />
+    <Project Path="tests/Chuvadi.Pdf.Color.Tests/Chuvadi.Pdf.Color.Tests.csproj" />
     <Project Path="tests/Chuvadi.Pdf.Content.Tests/Chuvadi.Pdf.Content.Tests.csproj" />
     <Project Path="tests/Chuvadi.Pdf.Documents.Tests/Chuvadi.Pdf.Documents.Tests.csproj" />
     <Project Path="tests/Chuvadi.Pdf.Encryption.Tests/Chuvadi.Pdf.Encryption.Tests.csproj" />
     <Project Path="tests/Chuvadi.Pdf.Filters.Tests/Chuvadi.Pdf.Filters.Tests.csproj" />
+    <Project Path="tests/Chuvadi.Pdf.Fonts.Cjk.Tests/Chuvadi.Pdf.Fonts.Cjk.Tests.csproj" />
     <Project Path="tests/Chuvadi.Pdf.Fonts.Rendering.Tests/Chuvadi.Pdf.Fonts.Rendering.Tests.csproj" />
     <Project Path="tests/Chuvadi.Pdf.Fonts.Tests/Chuvadi.Pdf.Fonts.Tests.csproj" />
     <Project Path="tests/Chuvadi.Pdf.Fonts.Woff2.Tests/Chuvadi.Pdf.Fonts.Woff2.Tests.csproj" />
@@ -83,9 +89,13 @@
     <Project Path="tests/Chuvadi.Pdf.Text.Tests/Chuvadi.Pdf.Text.Tests.csproj" />
     <Project Path="tests/Chuvadi.Pdf.Watermark.Tests/Chuvadi.Pdf.Watermark.Tests.csproj" />
     <Project Path="tests/Chuvadi.Pdf.Text.Shaping.Tests/Chuvadi.Pdf.Text.Shaping.Tests.csproj" />
+    <Project Path="tests/Chuvadi.Pdf.Tools.CjkSubset.Tests/Chuvadi.Pdf.Tools.CjkSubset.Tests.csproj" />
+    <Project Path="tests/Chuvadi.Pdf.Tools.LinearizeShrink.Tests/Chuvadi.Pdf.Tools.LinearizeShrink.Tests.csproj" />
     <Project Path="tests/Chuvadi.Pdf.Xfa.Tests/Chuvadi.Pdf.Xfa.Tests.csproj" />
   </Folder>
   <Folder Name="/tools/">
     <Project Path="tools/Chuvadi.Pdf.Cli/Chuvadi.Pdf.Cli.csproj" />
+    <Project Path="tools/Chuvadi.Pdf.Tools.CjkSubset/Chuvadi.Pdf.Tools.CjkSubset.csproj" />
+    <Project Path="tools/Chuvadi.Pdf.Tools.LinearizeShrink/Chuvadi.Pdf.Tools.LinearizeShrink.csproj" />
   </Folder>
 </Solution>

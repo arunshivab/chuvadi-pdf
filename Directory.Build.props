@@ -73,9 +73,31 @@
        .nupkg files, normally local-nuget), pack fails on any public API that
        was removed or changed since that release. CI packs without a
        baseline, because the previous release is not on any feed it can reach. -->
+  <!-- D-535: packages introduced in this release have no previous-release
+       baseline .nupkg, so they opt out of baseline comparison (package
+       validation still runs on them, just without a baseline). The list is set
+       here — not in each .csproj — because Directory.Build.props is evaluated
+       before the project body, so a flag set in the .csproj would not yet be
+       visible to the baseline condition below. build\pack.ps1 keeps the same
+       list so it does not demand a baseline file for those packages either;
+       keep the two lists in step. D-743 (F-2): establish the property as false
+       first, so it cannot be turned on for every package by an ambient
+       environment variable of the same name (MSBuild surfaces env vars as
+       properties) — only the explicit two-name condition below sets it true, and
+       a project property overrides an env var. -->
+  <PropertyGroup>
+    <ChuvadiBrandNewPackage>false</ChuvadiBrandNewPackage>
+  </PropertyGroup>
+  <!-- A1 (D-815): Chuvadi.Pdf.Fonts.Cjk is held out of 3.37.0 (IsPackable=false in
+       its csproj), so it is no longer a brand-new *published* package and is not
+       listed here. Jpeg2000 remains the one brand-new package this release. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Chuvadi.Pdf.Codecs.Jpeg2000'">
+    <ChuvadiBrandNewPackage>true</ChuvadiBrandNewPackage>
+  </PropertyGroup>
+
   <PropertyGroup Condition="$([MSBuild]::MakeRelative('$(MSBuildThisFileDirectory)', '$(MSBuildProjectDirectory)').Replace('\', '/').StartsWith('src/'))">
     <EnablePackageValidation>true</EnablePackageValidation>
-    <PackageValidationBaselinePath Condition="'$(ChuvadiBaselineDir)' != '' and '$(ChuvadiBaselineVersion)' != ''">$([System.IO.Path]::Combine('$(ChuvadiBaselineDir)', '$(MSBuildProjectName).$(ChuvadiBaselineVersion).nupkg'))</PackageValidationBaselinePath>
+    <PackageValidationBaselinePath Condition="'$(ChuvadiBaselineDir)' != '' and '$(ChuvadiBaselineVersion)' != '' and '$(ChuvadiBrandNewPackage)' != 'true'">$([System.IO.Path]::Combine('$(ChuvadiBaselineDir)', '$(MSBuildProjectName).$(ChuvadiBaselineVersion).nupkg'))</PackageValidationBaselinePath>
   </PropertyGroup>
 
   <!-- Version: controlled by build, not hardcoded here.

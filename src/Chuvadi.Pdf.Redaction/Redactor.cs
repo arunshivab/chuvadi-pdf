@@ -140,6 +140,31 @@ public static class Redactor
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(options);
+
+        // 3.37.0 (D-434, Tier 0 / IO-03): run redaction under the document's
+        // PdfLimits. Pattern location builds a display list through the shared
+        // walker, whose depth/operator checks are dormant without an open scope,
+        // so a crafted page took gigabytes on the pattern path while rectangle
+        // redaction (already scoped) was bounded.
+        using PdfWorkScope scope = PdfWorkScope.Enter(document.Objects.Limits, onWarning: document.Objects.OnWarning);
+
+        // 3.37.0 (D-434, Tier 0 / RED-10): a rectangle whose page index is
+        // outside the document used to be skipped silently, writing an
+        // unredacted file with no error — the caller believed PHI was removed
+        // when it was not. Fail closed: validate every rectangle's page index
+        // before any output is produced.
+        foreach (RedactionRect rect in options.Rectangles)
+        {
+            if (rect.PageIndex < 0 || rect.PageIndex >= document.PageCount)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(options),
+                    rect.PageIndex,
+                    "A redaction rectangle targets a page index outside the document (valid range 0.."
+                        + (document.PageCount - 1).ToString(System.Globalization.CultureInfo.InvariantCulture) + ").");
+            }
+        }
+
         if (options.Patterns.Count == 0)
         {
             return ApplyCore(output, document, options, null);
@@ -170,6 +195,35 @@ public static class Redactor
 
             if (survivors.Count == 0)
             {
+                // 3.37.0 (D-434, Tier 0 / RED-19): the per-page locator does not
+                // reach matches outside the page content it rewrites — a struct
+                // element's /Alt or /T, an optional-content layer name, a named
+                // destination, metadata. The verifier does. Gate the result on
+                // the verifier so ApplyWithReport fails closed on anything it
+                // would still flag, rather than returning an output that
+                // VerifyPatterns reports as unclean.
+                using (PdfDocument verify = PdfDocument.Open(new MemoryStream(buffer.ToArray(), writable: false), leaveOpen: false))
+                {
+                    // Only un-redacted pattern TEXT fails the gate. Attachments are
+                    // governed by the KeepAttachments policy (kept on purpose, and
+                    // listed as not scanned), and surviving annotations are caught
+                    // by the pass loop's annotationSurvives check, so neither is a
+                    // reason to fail closed here.
+                    List<RedactionSurvivor> remaining = new List<RedactionSurvivor>();
+                    foreach (RedactionSurvivor s in RedactionVerifier.VerifyPatterns(verify, new List<PatternRule>(options.Patterns)).Survivors)
+                    {
+                        if (s.Kind is RedactionSurvivorKind.Text or RedactionSurvivorKind.DocumentText)
+                        {
+                            remaining.Add(s);
+                        }
+                    }
+
+                    if (remaining.Count > 0)
+                    {
+                        throw new RedactionException(DescribeRemaining(remaining));
+                    }
+                }
+
                 buffer.Position = 0;
                 buffer.CopyTo(output);
                 return report;
@@ -242,6 +296,42 @@ public static class Redactor
         return sb.ToString();
     }
 
+    // 3.37.0 (D-434, Tier 0 / RED-19): message for matches the verifier still
+    // finds after redaction (outside the rewritten page content — metadata,
+    // layer names, struct /Alt or /T, named destinations), so nothing is
+    // written and the caller learns where the match is.
+    private static string DescribeRemaining(IReadOnlyList<RedactionSurvivor> remaining)
+    {
+        int document = 0;
+        int pages = 0;
+        foreach (RedactionSurvivor s in remaining)
+        {
+            if (s.PageIndex < 0)
+            {
+                document++;
+            }
+            else
+            {
+                pages++;
+            }
+        }
+
+        StringBuilder sb = new StringBuilder(
+            "Redaction left a pattern match the verifier still finds, so nothing was written:");
+        if (pages > 0)
+        {
+            sb.Append(' ').Append(pages.ToString(CultureInfo.InvariantCulture)).Append(" on a page;");
+        }
+
+        if (document > 0)
+        {
+            sb.Append(' ').Append(document.ToString(CultureInfo.InvariantCulture))
+                .Append(" outside the page content (metadata, a layer name, a structure element's /Alt or /T, or a named destination);");
+        }
+
+        return sb.ToString();
+    }
+
     private static RedactionReport ApplyCore(
         Stream output,
         PdfDocument document,
@@ -250,7 +340,6 @@ public static class Redactor
     {
         return PdfWriteGuard.Run(document, "redacted", () =>
         {
-
             // Force-load all reachable objects from the page graph. PdfObjectStore is lazy
             // and only contains resolved objects, so we must walk the graph before iterating.
             PreloadAllObjects(document);
@@ -313,6 +402,11 @@ public static class Redactor
             List<RedactionWork> work = new List<RedactionWork>();
             List<int> workPages = new List<int>();
 
+            // D-526 N-9: pages the caller asked to redact (by rectangle) that
+            // could not be mapped to a page object, so they are not redacted —
+            // reported rather than skipped silently.
+            List<int> pagesNotRedacted = new List<int>();
+
             // Pages to rewrite = those with rectangles plus those with applicable
             // text patterns (a page may need rewriting for patterns alone, with no
             // rectangles). Process in stable page order.
@@ -333,11 +427,21 @@ public static class Redactor
                 PdfWorkScope.ThrowIfCancellationRequested();
                 if (pageIndex >= document.PageCount)
                 {
+                    if (byPage.ContainsKey(pageIndex))
+                    {
+                        pagesNotRedacted.Add(pageIndex);
+                    }
+
                     continue;
                 }
 
                 if (!pageIds.TryGetValue(pageIndex, out PdfObjectId pageId))
                 {
+                    if (byPage.ContainsKey(pageIndex))
+                    {
+                        pagesNotRedacted.Add(pageIndex);
+                    }
+
                     continue;
                 }
 
@@ -384,14 +488,43 @@ public static class Redactor
             for (int i = 0; i < work.Count; i++)
             {
                 PdfWorkScope.ThrowIfCancellationRequested();
+
+                // Snapshot each form's context count so the contexts THIS page
+                // adds can be attributed to it (D-522 P-1).
+                Dictionary<int, int> before = new Dictionary<int, int>();
+                foreach (KeyValuePair<int, List<RedactContext>> invocation in run.FormInvocations)
+                {
+                    before[invocation.Key] = invocation.Value.Count;
+                }
+
                 CollectForms(
                     originals[i], PageContexts(work[i].Rects, work[i].Replacements), run,
                     work[i].Page.Resources, new HashSet<int>(), 0);
-                foreach (int formNum in run.FormInvocations.Keys)
+
+                foreach (KeyValuePair<int, List<RedactContext>> invocation in run.FormInvocations)
                 {
-                    formPages.TryAdd(formNum, i);
+                    int previous = before.TryGetValue(invocation.Key, out int c) ? c : 0;
+                    if (invocation.Value.Count > previous)
+                    {
+                        if (!run.FormContextsByWorkPage.TryGetValue(invocation.Key, out Dictionary<int, List<RedactContext>>? formByPage))
+                        {
+                            formByPage = new Dictionary<int, List<RedactContext>>();
+                            run.FormContextsByWorkPage[invocation.Key] = formByPage;
+                        }
+
+                        formByPage[i] = invocation.Value.GetRange(previous, invocation.Value.Count - previous);
+                    }
+
+                    formPages.TryAdd(invocation.Key, i);
                 }
             }
+
+            // RED-07 (3.37.0): a collected form is rewritten in place, so if it is
+            // drawn on more than one page — including pages NOT being redacted —
+            // redacting it removes content from every placement. Record, for each
+            // collected form, the document pages whose resources reference it (all
+            // pages, not just the redacted ones), so RewriteCollectedForms can warn.
+            RecordFormPageUse(document, run);
 
             // Phase 2 (parallel-capable) — the redaction interpreter and overlay
             // generation are pure functions of the page bytes and rectangles, with
@@ -493,6 +626,11 @@ public static class Redactor
             Dictionary<int, (PdfDictionary Dict, byte[] Content, List<BlankedImage> Images, PatternUses Uses)> rewrittenForms =
                 RewriteCollectedForms(document, run, allObjects, removedContentStreamNums, formPages, counts);
 
+            // C-2 fail-closed (D-492): blank any form nested deeper than the safe
+            // collection depth that is reachable only through that deep path, so
+            // no unredacted content survives below the limit.
+            BlankOverDeepForms(document, run, allObjects, removedContentStreamNums, rewrittenForms);
+
             // An image whose Do was removed must leave the file, not just the
             // content stream: prune it from the rewritten pages' and forms'
             // /XObject resources, then omit it below if nothing else reaches it.
@@ -542,6 +680,17 @@ public static class Redactor
             // keep only what the pages still inheriting them use.
             Dictionary<int, PdfDictionary> replacedNodes = PruneInheritedResources(
                 document, pageIds, work, modifiedPages, rewrittenPageNums, run, pipeline, orphanImageCandidates);
+
+            // D-516 N-2 / D-522 P-1: a form drawn on several pages is rewritten in
+            // place with every page's rectangles, so redacting it under one page
+            // would otherwise change it on the others. Give each page that draws
+            // it (through its own /XObject entry) a copy redacted with only that
+            // page's own rectangles — a page keeps content its own rectangles did
+            // not touch, and keeps its own redaction where they did. Pages whose
+            // reference cannot be isolated (inherited, or reached only through
+            // another form) fall back to the in-place blank and are warned about.
+            Dictionary<int, PdfDictionary> copyOnWritePages = IsolateSharedFormsPerPage(
+                document, run, allObjects, pageIds, work, modifiedPages, rewrittenForms, orphanImageCandidates, ref nextObjectNum);
 
             // LA-04: neutralise the structure tree so redacted text cannot be
             // recovered through /ActualText, /Alt, or marked-content references in the
@@ -637,6 +786,12 @@ public static class Redactor
                     continue;
                 }
 
+                if (copyOnWritePages.TryGetValue(obj.Id.ObjectNumber, out PdfDictionary? cowPage))
+                {
+                    allObjects.Add(new PdfIndirectObject(obj.Id, cowPage));
+                    continue;
+                }
+
                 allObjects.Add(obj);
             }
 
@@ -682,6 +837,48 @@ public static class Redactor
             // nothing unscrubbed is carried through.
             List<string> catalogEntriesRemoved = DropUnwrittenCatalogEntries(allObjects, trailer);
 
+            // D-516 N-1 / D-520 D-1: a form XObject the over-deep blank path
+            // spared this run (its chain was blanked, but another resource
+            // dictionary also named it) carries its plaintext through the sweep
+            // below when the surviving entry is one no content draws (same page,
+            // or a page that was not redacted). Drop such an entry — but ONLY
+            // for a spared form that nothing draws and that is used for no other
+            // purpose — so the sweep removes it. A form drawn anywhere (through
+            // any scope), or referenced as a soft mask, group or other
+            // non-drawing reference, and any form the over-deep path did not
+            // spare, is left whole.
+            DropUndrawnDrawables(allObjects, run);
+
+            // D-508 F-1: drop every object not reachable from the trailer, so an
+            // over-deep form chain that was blanked (and whose deeper members,
+            // images or shared leaves were only orphaned, not removed) leaves no
+            // plaintext bytes behind. One generic sweep closes the image, shared
+            // and cyclic cases that the targeted blank-expansion missed.
+            allObjects = PdfWriter.KeepReachableFromTrailer(allObjects, trailer);
+
+            // D-528: redaction rewrites the file, which invalidates any existing
+            // signature. A signed document (a signed /ByteRange or a catalog
+            // /Perms) is refused unless the caller opts in; when they do, the
+            // voided signature is reported. Checked here, after the output object
+            // set and the catalog-removal report are built, so the signature
+            // probe (which resolves AcroForm fields) cannot change them — and
+            // before any bytes are written, so it still fails closed.
+            bool signaturesInvalidated = false;
+            if (document.IsSigned)
+            {
+                if (!options.AllowSignatureInvalidation)
+                {
+                    throw new SignedDocumentModificationException(
+                        "Redacting rewrites the whole file and would invalidate the document's existing "
+                        + "signature; set RedactionOptions.AllowSignatureInvalidation to redact it anyway.");
+                }
+
+                signaturesInvalidated = true;
+                document.OnWarning?.Invoke(new PdfWarning(
+                    PdfWarningKind.SignaturesInvalidated, null, "Redactor",
+                    "The document carried a digital signature; redaction rewrote the file and invalidated it."));
+            }
+
             PdfWriter.Write(output, allObjects, trailer);
 
             List<PageRedactionReport> report = new List<PageRedactionReport>(work.Count);
@@ -697,8 +894,15 @@ public static class Redactor
                 AttachmentsRemoved = parts.AttachmentsRemoved,
                 AttachmentsNotScanned = parts.AttachmentsNotScanned,
                 ScriptsRemoved = parts.ScriptsRemoved,
+                SharedFormsRedactedAcrossPages = run.SharedFormWarnings,
+                PagesNotRedacted = pagesNotRedacted,
+                SignaturesInvalidated = signaturesInvalidated,
             };
-        });
+        // D-530: redaction owns its signature check (it must detect late, just
+        // before PdfWriter.Write, so resolving the AcroForm fields does not
+        // perturb the catalog-removal report — see the block above). It therefore
+        // opts out of the shared PdfWriteGuard signature check.
+        }, checkSignatures: false);
     }
 
     /// <summary>
@@ -1322,7 +1526,7 @@ public static class Redactor
                 continue;
             }
 
-            if (!properties.TryGetValue(PdfName.Intern(operands[i].RawText), out PdfPrimitive? value))
+            if (!properties.TryGetValue(PdfName.Intern(DecodeNameText(operands[i].RawText)), out PdfPrimitive? value))
             {
                 continue;
             }
@@ -1360,7 +1564,7 @@ public static class Redactor
             || resources is null
             || !resources.TryGetValue(PdfName.Intern("Properties"), out PdfPrimitive? pv)
             || store.Resolve(pv) is not PdfDictionary properties
-            || !properties.TryGetValue(PdfName.Intern(operands[^1].RawText), out PdfPrimitive? entry)
+            || !properties.TryGetValue(PdfName.Intern(DecodeNameText(operands[^1].RawText)), out PdfPrimitive? entry)
             || store.Resolve(entry) is not PdfDictionary list)
         {
             return null;
@@ -1980,6 +2184,12 @@ public static class Redactor
     // Nested patterns (a pattern painted inside a pattern cell) are followed
     // to this depth; deeper cells are emptied.
     private const int MaxPatternDepth = 4;
+
+    // Form XObjects are collected (and so rewritten) up to this nesting depth.
+    // A form reached only below it is blanked instead of left unredacted, so
+    // redaction fails closed rather than open (C-2, D-492). Real documents do
+    // not nest form XObjects anywhere near this deep.
+    private const int MaxFormCollectDepth = 32;
 
     // A form that inherits its resources and could not be given its own
     // copy (it is drawn with different resources in different places) cannot
@@ -3360,7 +3570,7 @@ public static class Redactor
             return;
         }
 
-        string gsName = operands[0].RawText.TrimStart('/');
+        string gsName = DecodeNameText(operands[0].RawText);
         if (resources is null
             || !resources.TryGetValue(PdfName.Intern("ExtGState"), out PdfPrimitive? extValue)
             || store.Resolve(extValue) is not PdfDictionary states
@@ -3398,7 +3608,7 @@ public static class Redactor
             return null;
         }
 
-        string fontName = nameToken.RawText.TrimStart('/');
+        string fontName = DecodeNameText(nameToken.RawText);
         if (cache.TryGetValue(fontName, out PdfFont? cached))
         {
             return cached;
@@ -3436,7 +3646,7 @@ public static class Redactor
             return null;
         }
 
-        string fontName = nameToken.RawText.TrimStart('/');
+        string fontName = DecodeNameText(nameToken.RawText);
 
         if (!resources.TryGetValue(PdfName.Intern("Font"), out PdfPrimitive? fontDictValue)
             || store.Resolve(fontDictValue) is not PdfDictionary fonts
@@ -3671,26 +3881,152 @@ public static class Redactor
         // both). Forms still map through BaseCtm in the combined transform below.
         Transform local = state.TextMatrix;
 
-        for (int i = 0; i < text.Length; i++)
+        // C-1 (D-492): step the operand by glyph CODE, not by byte, when the
+        // active font's code lengths and widths are known. A composite (Type0)
+        // font's codes are two bytes (Identity-H) or variable (its CMap); walking
+        // byte-by-byte with a 256-entry table gave every byte a 500-unit advance,
+        // so covered glyphs were mislocated — kept, moved out of the box, or split
+        // in half. Stepping by code measures each glyph by /W and drops it whole.
+        byte[] rawBytes = Encoding.Latin1.GetBytes(text);
+        IReadOnlyList<GlyphStep> steps = state.Font is PdfFont activeFont
+            ? activeFont.StepGlyphs(rawBytes)
+            : System.Array.Empty<GlyphStep>();
+        int totalStepBytes = 0;
+        foreach (GlyphStep st in steps)
         {
-            int code = text[i];
-            int width1000 =
-                (state.GlyphWidths is int[] gw && code >= 0 && code < 256 && gw[code] > 0)
-                    ? gw[code]
-                    : 500;
-            advance[i] = width1000 + SpacingIn1000(text[i], state);
-            double advUser = (width1000 / 1000.0 * state.FontSize
-                + state.CharSpacing
-                + (code == 32 ? state.WordSpacing : 0.0)) * state.HorizontalScaling;
+            totalStepBytes += st.ByteLength;
+        }
 
-            glyphX0[i] = cursor;
-            glyphX1[i] = cursor + advUser;
-            bool inRegion = MatchSpan(
-                cursor, cursor + advUser, text[i], state, local, contexts, out string? replacement);
-            drop[i] = inRegion;
-            glyphReplacement[i] = replacement;
+        // D-502 N-1a: a composite font whose writing mode is indeterminate (its
+        // body /WMode and dictionary /WMode conflict, or one is unreadable) must
+        // not be stepped as if its orientation were known — viewers disagree, so
+        // a glyph the redactor keeps horizontally can sit under the box
+        // vertically in another viewer. Route it to the fail-closed branch.
+        bool verticalIndeterminate = state.Font is PdfFont fIndet && fIndet.IsComposite && fIndet.IsVerticalIndeterminate;
+        bool useSteps = steps.Count > 0 && totalStepBytes == text.Length && !verticalIndeterminate;
 
-            cursor += advUser;
+        if (useSteps)
+        {
+            bool vertical = state.Font is PdfFont vf && vf.IsVertical;
+            double columnHalf = Math.Abs(state.FontSize) * 0.6;
+            double cursorY = 0.0;
+            int bi = 0;
+            foreach (GlyphStep st in steps)
+            {
+                int len = st.ByteLength;
+                double width1000 = st.Width != 0 ? Math.Abs(st.Width) : (vertical ? 1000.0 : 500.0);
+                double spacing1000 = state.FontSize > 0
+                    ? (state.CharSpacing + (st.WordSpaceByte ? state.WordSpacing : 0.0)) * 1000.0 / state.FontSize
+                    : 0.0;
+                double codeAdvance = width1000 + spacing1000;
+                bool inRegion;
+                string? replacement;
+                double advUser;
+                if (vertical)
+                {
+                    // Identity-V and other vertical CMaps advance down the Y axis;
+                    // the glyph cell is a generous column (±0.6 em) spanning this
+                    // code's vertical advance, so a covered glyph is located.
+                    advUser = width1000 / 1000.0 * state.FontSize + state.CharSpacing;
+                    inRegion = MatchCell(
+                        -columnHalf, cursorY - advUser, columnHalf, cursorY, state, local, contexts, out replacement);
+                }
+                else
+                {
+                    advUser = (width1000 / 1000.0 * state.FontSize
+                        + state.CharSpacing
+                        + (st.WordSpaceByte ? state.WordSpacing : 0.0)) * state.HorizontalScaling;
+                    inRegion = MatchSpan(
+                        cursor, cursor + advUser, text[bi], state, local, contexts, out replacement);
+                }
+
+                // Assign the whole code's decision to all of its bytes; the full
+                // advance sits on the first byte (0 on the continuation bytes) so a
+                // dropped code's gap equals its advance and survivors keep place.
+                for (int j = 0; j < len && bi + j < text.Length; j++)
+                {
+                    int k = bi + j;
+                    drop[k] = inRegion;
+                    advance[k] = j == 0 ? codeAdvance : 0.0;
+                    glyphX0[k] = j == 0 ? cursor : cursor + advUser;
+                    glyphX1[k] = cursor + advUser;
+                    glyphReplacement[k] = j == 0 ? replacement : null;
+                }
+
+                if (vertical)
+                {
+                    cursorY -= advUser;
+                }
+                else
+                {
+                    cursor += advUser;
+                }
+
+                bi += len;
+            }
+        }
+        else if (state.Font is PdfFont composite && composite.IsComposite)
+        {
+            // N-1 (D-495): a composite (Type0) font whose code lengths are not
+            // known — an embedded CMap we could not read, or a predefined CMap we
+            // do not have. We cannot locate individual glyphs, and stepping
+            // byte-by-byte would split multi-byte codes and leave halves of covered
+            // text behind (the re-opened C-1 leak). Fail closed: if the run overlaps
+            // any redaction region, drop the whole operand; otherwise keep it as-is.
+            // Never byte-step a composite font.
+            double runWidth = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                runWidth += ((500.0 / 1000.0 * state.FontSize)
+                    + state.CharSpacing
+                    + (text[i] == 32 ? state.WordSpacing : 0.0)) * state.HorizontalScaling;
+            }
+
+            double band = Math.Abs(state.FontSize);
+            // Fail closed under EITHER layout: a horizontal band across the run,
+            // OR a vertical column down from the baseline (for an indeterminate
+            // or unknown CMap a viewer may lay the run out vertically). Drop the
+            // whole operand if either could meet a region (D-502 N-1a).
+            double columnHalf = band * 0.6;
+            bool overlaps = MatchCell(
+                cursor, state.TextRise - (0.3 * band), cursor + runWidth, state.TextRise + band,
+                state, local, contexts, out _)
+                || MatchCell(
+                cursor - columnHalf, state.TextRise - runWidth, cursor + columnHalf, state.TextRise + band,
+                state, local, contexts, out _);
+            for (int i = 0; i < text.Length; i++)
+            {
+                drop[i] = overlaps;
+                advance[i] = 0.0;
+                glyphX0[i] = cursor;
+                glyphX1[i] = cursor + runWidth;
+            }
+
+            cursor += runWidth;
+        }
+        else
+        {
+            for (int i = 0; i < text.Length; i++)
+            {
+                int code = text[i];
+                int width1000 =
+                    (state.GlyphWidths is int[] gw && code >= 0 && code < 256 && gw[code] > 0)
+                        ? gw[code]
+                        : 500;
+                advance[i] = width1000 + SpacingIn1000(text[i], state);
+                double advUser = (width1000 / 1000.0 * state.FontSize
+                    + state.CharSpacing
+                    + (code == 32 ? state.WordSpacing : 0.0)) * state.HorizontalScaling;
+
+                glyphX0[i] = cursor;
+                glyphX1[i] = cursor + advUser;
+                bool inRegion = MatchSpan(
+                    cursor, cursor + advUser, text[i], state, local, contexts, out string? replacement);
+                drop[i] = inRegion;
+                glyphReplacement[i] = replacement;
+
+                cursor += advUser;
+            }
         }
 
         // Advance the in-line text cursor so a subsequent show operator on the
@@ -3827,11 +4163,19 @@ public static class Redactor
         // Flatten the array into ordered glyphs, recording the kern number that
         // precedes each (a TJ number k shifts the next glyph left by k/1000 of
         // the text space).
+        // C-1 (D-492): flatten per glyph CODE, not per byte. For a composite
+        // (Type0) font each code is two bytes (Identity-H) or variable; the
+        // code's bytes are kept together (stepLen marks a code's first byte, 0 on
+        // its continuation bytes) so a covered glyph is dropped whole and never
+        // split. The width sits on the first byte, 0 on the continuation bytes.
         List<char> chars = new List<char>();
         List<double> widths = new List<double>();
         List<double> leadKern = new List<double>();
+        List<int> stepLen = new List<int>();
+        List<bool> wordSpace = new List<bool>();
         double pendingKern = 0.0;
         bool sawArray = false;
+        bool compositeIndeterminate = false;
 
         for (int t = 0; t < operands.Count; t++)
         {
@@ -3859,19 +4203,73 @@ public static class Redactor
             if (tok.Type == PdfTokenType.LiteralString || tok.Type == PdfTokenType.HexString)
             {
                 string s = ExtractString(tok);
-                for (int j = 0; j < s.Length; j++)
+                byte[] sbytes = Encoding.Latin1.GetBytes(s);
+                IReadOnlyList<GlyphStep> steps = state.Font is PdfFont tjFont
+                    ? tjFont.StepGlyphs(sbytes)
+                    : System.Array.Empty<GlyphStep>();
+                int stepByteSum = 0;
+                foreach (GlyphStep gstep in steps)
                 {
-                    int code = s[j];
-                    int width1000 =
-                        (state.GlyphWidths is int[] gw && code >= 0 && code < 256 && gw[code] > 0)
-                            ? gw[code]
-                            : 500;
-                    chars.Add(s[j]);
-                    widths.Add(width1000);
-                    leadKern.Add(j == 0 ? pendingKern : 0.0);
-                    pendingKern = 0.0;
+                    stepByteSum += gstep.ByteLength;
+                }
+
+                bool stringUsesSteps = steps.Count > 0 && stepByteSum == s.Length;
+                bool first = true;
+                if (stringUsesSteps)
+                {
+                    int p = 0;
+                    foreach (GlyphStep gstep in steps)
+                    {
+                        int len = gstep.ByteLength;
+                        double codeWidth = gstep.Width != 0 ? Math.Abs(gstep.Width) : 500;
+                        for (int j = 0; j < len && p + j < s.Length; j++)
+                        {
+                            chars.Add(s[p + j]);
+                            widths.Add(j == 0 ? codeWidth : 0.0);
+                            leadKern.Add(first && j == 0 ? pendingKern : 0.0);
+                            stepLen.Add(j == 0 ? len : 0);
+                            wordSpace.Add(j == 0 && gstep.WordSpaceByte);
+                        }
+
+                        pendingKern = 0.0;
+                        first = false;
+                        p += len;
+                    }
+                }
+                else
+                {
+                    // N-1 (D-495): a composite font here means indeterminate code
+                    // lengths (no steps). Flag it; the operator fails closed below
+                    // rather than byte-stepping, which would split multi-byte codes.
+                    if (state.Font is PdfFont cfTj && cfTj.IsComposite)
+                    {
+                        compositeIndeterminate = true;
+                    }
+
+                    for (int j = 0; j < s.Length; j++)
+                    {
+                        int code = s[j];
+                        double width1000 =
+                            (state.GlyphWidths is int[] gw && code >= 0 && code < 256 && gw[code] > 0)
+                                ? gw[code]
+                                : 500;
+                        chars.Add(s[j]);
+                        widths.Add(width1000);
+                        leadKern.Add(j == 0 ? pendingKern : 0.0);
+                        stepLen.Add(1);
+                        wordSpace.Add(code == 32);
+                        pendingKern = 0.0;
+                    }
                 }
             }
+        }
+
+        // D-502 N-1a: an indeterminate-writing-mode composite font fails closed
+        // for the whole operator, regardless of whether its codes stepped,
+        // because viewers disagree on its orientation.
+        if (state.Font is PdfFont tjIndet && tjIndet.IsComposite && tjIndet.IsVerticalIndeterminate)
+        {
+            compositeIndeterminate = true;
         }
 
         int n = chars.Count;
@@ -3885,29 +4283,116 @@ public static class Redactor
         string?[] glyphReplacement = new string?[n];
         double[] glyphX0 = new double[n];
         double[] glyphX1 = new double[n];
+        double[] advance1000 = new double[n];
         bool anyDropped = false;
         bool allDropped = true;
         bool anyReplacement = false;
         double cursor = state.TextX;
         Transform local = state.TextMatrix;
+        bool vertical = state.Font is PdfFont tjvf && tjvf.IsVertical;
+        double columnHalf = Math.Abs(state.FontSize) * 0.6;
+        double cursorY = 0.0;
 
-        for (int i = 0; i < n; i++)
+        if (compositeIndeterminate)
         {
-            // Apply the kern preceding this glyph (TJ number k → shift left by
-            // k/1000 × font size) before measuring its span.
-            cursor -= leadKern[i] / 1000.0 * state.FontSize * state.HorizontalScaling;
+            // N-1 (D-495): a composite (Type0) font with unknown code lengths. We
+            // cannot locate individual glyphs; byte-stepping would split codes and
+            // leak. Fail closed over the whole operator: if the run overlaps any
+            // redaction region, drop it entirely; otherwise keep it unchanged.
+            double runWidth = 0;
+            for (int i = 0; i < n; i++)
+            {
+                runWidth += ((500.0 / 1000.0 * state.FontSize)
+                    + state.CharSpacing
+                    + (wordSpace[i] ? state.WordSpacing : 0.0)) * state.HorizontalScaling;
+            }
 
-            double advUser = (widths[i] / 1000.0 * state.FontSize
-                + state.CharSpacing
-                + (chars[i] == 32 ? state.WordSpacing : 0.0)) * state.HorizontalScaling;
-            glyphX0[i] = cursor;
-            glyphX1[i] = cursor + advUser;
-            bool inRegion = MatchSpan(
-                cursor, cursor + advUser, (char)chars[i], state, local, contexts, out string? replacement);
-            drop[i] = inRegion;
-            glyphReplacement[i] = replacement;
+            double band = Math.Abs(state.FontSize);
+            // Fail closed under EITHER layout (D-502 N-1a): a horizontal band
+            // across the run, or a vertical column down from the baseline.
+            double failColumnHalf = band * 0.6;
+            bool overlaps = MatchCell(
+                cursor, state.TextRise - (0.3 * band), cursor + runWidth, state.TextRise + band,
+                state, local, contexts, out _)
+                || MatchCell(
+                cursor - failColumnHalf, state.TextRise - runWidth, cursor + failColumnHalf, state.TextRise + band,
+                state, local, contexts, out _);
+            state.TextX = cursor + runWidth;
+            if (overlaps)
+            {
+                if (state.Counts is RedactCounts failCounts)
+                {
+                    failCounts.GlyphsRemoved += n;
+                }
 
-            cursor += advUser;
+                return true;
+            }
+
+            WriteOriginalTJ(output, operands);
+            return false;
+        }
+
+        // Walk by glyph CODE (stepLen marks a code's first byte): measure each
+        // code once, drop it whole, and keep its bytes together (C-1, D-492).
+        int ci = 0;
+        while (ci < n)
+        {
+            int len = stepLen[ci] > 0 ? stepLen[ci] : 1;
+
+            // Apply the kern preceding this code (TJ number k → shift the next
+            // glyph by k/1000 × font size) before measuring its span.
+            if (vertical)
+            {
+                cursorY += leadKern[ci] / 1000.0 * state.FontSize;
+            }
+            else
+            {
+                cursor -= leadKern[ci] / 1000.0 * state.FontSize * state.HorizontalScaling;
+            }
+
+            double codeWidth1000 = widths[ci];
+            double spacing1000 = state.FontSize > 0
+                ? (state.CharSpacing + (wordSpace[ci] ? state.WordSpacing : 0.0)) * 1000.0 / state.FontSize
+                : 0.0;
+            double codeAdvance1000 = codeWidth1000 + spacing1000;
+            bool inRegion;
+            string? replacement;
+            double advUser;
+            if (vertical)
+            {
+                advUser = codeWidth1000 / 1000.0 * state.FontSize + state.CharSpacing;
+                inRegion = MatchCell(
+                    -columnHalf, cursorY - advUser, columnHalf, cursorY, state, local, contexts, out replacement);
+            }
+            else
+            {
+                advUser = (codeWidth1000 / 1000.0 * state.FontSize
+                    + state.CharSpacing
+                    + (wordSpace[ci] ? state.WordSpacing : 0.0)) * state.HorizontalScaling;
+                inRegion = MatchSpan(
+                    cursor, cursor + advUser, chars[ci], state, local, contexts, out replacement);
+            }
+
+            for (int j = 0; j < len && ci + j < n; j++)
+            {
+                int k = ci + j;
+                drop[k] = inRegion;
+                advance1000[k] = j == 0 ? codeAdvance1000 : 0.0;
+                glyphX0[k] = j == 0 ? cursor : cursor + advUser;
+                glyphX1[k] = cursor + advUser;
+                glyphReplacement[k] = j == 0 ? replacement : null;
+            }
+
+            if (vertical)
+            {
+                cursorY -= advUser;
+            }
+            else
+            {
+                cursor += advUser;
+            }
+
+            ci += len;
         }
 
         // Advance the in-line text cursor (see EmitRedactedText) so a following
@@ -3979,7 +4464,7 @@ public static class Redactor
                 while (idx < n && drop[idx])
                 {
                     disp += -leadKern[idx];
-                    disp += widths[idx] + SpacingIn1000(chars[idx], state);
+                    disp += advance1000[idx];
                     if (replacement is null)
                     {
                         replacement = glyphReplacement[idx];
@@ -4290,15 +4775,27 @@ public static class Redactor
         double x0, double x1, char glyph, RedactState state, Transform local,
         IReadOnlyList<RedactContext> contexts, out string? replacement)
     {
-        replacement = null;
         double bottom = GlyphInkBottom(state, glyph) + state.TextRise;
         double top = GlyphInkTop(state, glyph) + state.TextRise;
+        return MatchCell(x0, bottom, x1, top, state, local, contexts, out replacement);
+    }
+
+    // C-1 (D-492): tests a text-space glyph cell (x0,y0)-(x1,y1) against every
+    // redaction rectangle, in the same frames MatchSpan uses. Used directly for
+    // vertical (Identity-V) writing, where the glyph advances down the Y axis and
+    // the horizontal span is a generous column width, so a covered glyph in a
+    // vertical run is located and removed rather than left in the file.
+    private static bool MatchCell(
+        double x0, double y0, double x1, double y1, RedactState state, Transform local,
+        IReadOnlyList<RedactContext> contexts, out string? replacement)
+    {
+        replacement = null;
         for (int c = 0; c < contexts.Count; c++)
         {
             RedactContext context = contexts[c];
             foreach (Transform combined in TextFrames(local, state, context))
             {
-                RectangleF box = TransformedBox(combined, x0, bottom, x1, top);
+                RectangleF box = TransformedBox(combined, x0, y0, x1, y1);
                 for (int r = 0; r < context.Rects.Count; r++)
                 {
                     if (!box.Intersect(context.Rects[r]).IsEmpty)
@@ -4449,7 +4946,7 @@ public static class Redactor
             return null;
         }
 
-        string name = nameToken.RawText.TrimStart('/');
+        string name = DecodeNameText(nameToken.RawText);
 
         if (!resources.TryGetValue(PdfName.XObject, out PdfPrimitive? xobjValue) ||
             store.Resolve(xobjValue) is not PdfDictionary xobjects)
@@ -4583,6 +5080,21 @@ public static class Redactor
             return;
         }
 
+        // C-2 fail-closed (D-492): a form that would nest deeper than the safe
+        // collection depth is not collected or rewritten here, so it would keep
+        // unredacted content. Mark it to be blanked instead of leaving it, the
+        // way PageScrubber removes over-deep forms (B15). A form also reached
+        // within the limit is still recorded and rewritten normally below.
+        if (depth + 1 > MaxFormCollectDepth)
+        {
+            lock (run.Sync)
+            {
+                run.FormsToBlank.Add(objNum);
+            }
+
+            return;
+        }
+
         Transform formMatrix = GetFormMatrix(stream, run.Store);
         List<RedactContext> formContexts = new List<RedactContext>(contexts.Count);
         foreach (RedactContext ctx in contexts)
@@ -4642,6 +5154,724 @@ public static class Redactor
         tok.Seek(eiEnd < 0 ? content.Length : eiEnd);
     }
 
+    // RED-07 (3.37.0): records, for each collected form, every document page
+    // that DRAWS it (a Do on the page's own content), including pages that are
+    // not being redacted. A form rewritten in place is redacted for all of them,
+    // so RewriteCollectedForms can warn when a shared form is redacted. Actual
+    // Do operators are counted, not resource references, so a form merely listed
+    // in a page's (or the page tree's inherited) resources is not miscounted.
+    // Page-level scope per the D-434 lean: a form drawn only inside another form
+    // is attributed through its direct page draws, not followed recursively.
+    private static void RecordFormPageUse(PdfDocument document, RedactRun run)
+    {
+        if (run.FormInvocations.Count == 0)
+        {
+            return;
+        }
+
+        HashSet<int> collected = new HashSet<int>(run.FormInvocations.Keys);
+        for (int page = 0; page < document.PageCount; page++)
+        {
+            PdfWorkScope.ThrowIfCancellationRequested();
+            PdfPage p = document.Pages[page];
+            byte[] content = LoadContentBytes(p, document.Objects, run.Pipeline);
+
+            // D-526 P-2/P-3: count a form drawn through a nesting form or through
+            // an annotation's appearance, not only one drawn directly on the
+            // page, so those placements enter the per-page isolation pass below.
+            HashSet<int> drawn = new HashSet<int>();
+            CollectFormsDrawnDeep(content, p.Resources, run.Store, run.Pipeline, drawn, new HashSet<int>(), 0);
+            foreach ((byte[] apContent, PdfDictionary? apResources) in AnnotationAppearances(p.Dictionary, run.Store, run.Pipeline))
+            {
+                CollectFormsDrawnDeep(apContent, apResources, run.Store, run.Pipeline, drawn, new HashSet<int>(), 0);
+            }
+
+            foreach (int formNum in drawn)
+            {
+                if (!collected.Contains(formNum))
+                {
+                    continue;
+                }
+
+                if (!run.FormPageSet.TryGetValue(formNum, out HashSet<int>? pages))
+                {
+                    pages = new HashSet<int>();
+                    run.FormPageSet[formNum] = pages;
+                }
+
+                pages.Add(page);
+            }
+        }
+    }
+
+    // The object numbers of form XObjects drawn (via Do) directly in a content
+    // stream, resolved against the given resources.
+    private static IEnumerable<int> FormsDrawnIn(byte[] content, PdfDictionary? resources, PdfObjectStore store)
+    {
+        using MemoryStream input = new MemoryStream(content);
+        using PdfTokenizer tok = new PdfTokenizer(input);
+        List<PdfToken> pending = new List<PdfToken>();
+        while (true)
+        {
+            PdfToken token = tok.Read();
+            if (token.IsEndOfStream)
+            {
+                break;
+            }
+
+            if (token.Type != PdfTokenType.Keyword)
+            {
+                pending.Add(token);
+                continue;
+            }
+
+            if (token.RawText == "BI")
+            {
+                SkipInlineImage(tok, content);
+            }
+            else if (token.RawText == "Do")
+            {
+                (int ObjNum, PdfStream Stream)? resolved = ResolveXObjectRef(pending, resources, store);
+                if (resolved is not null && resolved.Value.ObjNum >= 0 && IsForm(resolved.Value.Stream))
+                {
+                    yield return resolved.Value.ObjNum;
+                }
+            }
+
+            pending.Clear();
+        }
+    }
+
+    // ── D-526 P-2/P-3: transitive form placement (nested + annotation) ────────
+
+    // Every form object number drawn in a content stream, following nested forms
+    // (one form drawn inside another) with a cycle/depth guard, so FormPageSet
+    // counts a shared form reached through a nesting form — not only one drawn
+    // directly on the page.
+    private static void CollectFormsDrawnDeep(
+        byte[] content, PdfDictionary? resources, PdfObjectStore store, FilterPipeline pipeline,
+        HashSet<int> into, HashSet<int> visited, int depth)
+    {
+        if (depth > MaxFormCollectDepth)
+        {
+            return;
+        }
+
+        foreach (int formNum in FormsDrawnIn(content, resources, store))
+        {
+            into.Add(formNum);
+            if (!visited.Add(formNum))
+            {
+                continue;
+            }
+
+            if (store.ResolveById(new PdfObjectId(formNum, 0)) is not PdfStream form)
+            {
+                continue;
+            }
+
+            byte[] formContent;
+            try
+            {
+                formContent = DecodeStream(form, pipeline);
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+
+            CollectFormsDrawnDeep(
+                formContent, ResolveFormResources(form, resources, store), store, pipeline, into, visited, depth + 1);
+        }
+    }
+
+    // The normal (/N) appearance streams of a page's annotations, each with the
+    // resources it draws against, so a form a page draws only through an
+    // annotation's appearance is counted and can be isolated.
+    private static IEnumerable<(byte[] Content, PdfDictionary? Resources)> AnnotationAppearances(
+        PdfDictionary page, PdfObjectStore store, FilterPipeline pipeline)
+    {
+        if (!page.TryGetValue(PdfName.Intern("Annots"), out PdfPrimitive? av)
+            || store.Resolve(av) is not PdfArray annots)
+        {
+            yield break;
+        }
+
+        PdfDictionary? pageResources = page.TryGetValue(PdfName.Resources, out PdfPrimitive? prv)
+            ? store.Resolve(prv) as PdfDictionary
+            : null;
+
+        for (int i = 0; i < annots.Count; i++)
+        {
+            if (store.Resolve(annots[i]) is not PdfDictionary annot
+                || !annot.TryGetValue(PdfName.Intern("AP"), out PdfPrimitive? apv)
+                || store.Resolve(apv) is not PdfDictionary ap
+                || !ap.TryGetValue(PdfName.Intern("N"), out PdfPrimitive? nv))
+            {
+                continue;
+            }
+
+            foreach (PdfStream apForm in AppearanceStreams(store.Resolve(nv), store))
+            {
+                byte[] apContent;
+                try
+                {
+                    apContent = DecodeStream(apForm, pipeline);
+                }
+                catch (Exception)
+                {
+                    continue;
+                }
+
+                yield return (apContent, ResolveFormResources(apForm, pageResources, store));
+            }
+        }
+    }
+
+    // An appearance's /N is either one stream or a sub-dictionary of
+    // appearance-state streams (PDF 32000-1:2008 §12.5.5).
+    private static IEnumerable<PdfStream> AppearanceStreams(PdfPrimitive? normal, PdfObjectStore store)
+    {
+        if (normal is PdfStream stream)
+        {
+            yield return stream;
+        }
+        else if (normal is PdfDictionary states)
+        {
+            foreach (PdfName key in states.Keys)
+            {
+                if (store.Resolve(states[key]) is PdfStream state)
+                {
+                    yield return state;
+                }
+            }
+        }
+    }
+
+    // True when the target form is reachable from the page — through the page's
+    // own resources (directly or inside a nested form) or through one of its
+    // annotations' appearances — so a page that must differ from the in-place
+    // blank can be isolated rather than silently over-redacted.
+    private static bool FormReachableFromPage(
+        PdfDictionary pageDict, int target, PdfObjectStore store)
+    {
+        if (pageDict.TryGetValue(PdfName.Resources, out PdfPrimitive? rv)
+            && store.Resolve(rv) is PdfDictionary resources
+            && ResourcesReachForm(resources, target, store, new HashSet<int>(), 0))
+        {
+            return true;
+        }
+
+        if (!pageDict.TryGetValue(PdfName.Intern("Annots"), out PdfPrimitive? av)
+            || store.Resolve(av) is not PdfArray annots)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < annots.Count; i++)
+        {
+            if (store.Resolve(annots[i]) is not PdfDictionary annot
+                || !annot.TryGetValue(PdfName.Intern("AP"), out PdfPrimitive? apv)
+                || store.Resolve(apv) is not PdfDictionary ap
+                || !ap.TryGetValue(PdfName.Intern("N"), out PdfPrimitive? nv))
+            {
+                continue;
+            }
+
+            if (nv is PdfReference nr && nr.ObjectId.ObjectNumber == target)
+            {
+                return true;
+            }
+
+            foreach (PdfStream apForm in AppearanceStreams(store.Resolve(nv), store))
+            {
+                PdfDictionary? apRes = ResolveFormResources(apForm, null, store);
+                if (apRes is not null && ResourcesReachForm(apRes, target, store, new HashSet<int>(), 0))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // Whether a resource dictionary's /XObject names the target form, directly or
+    // inside a nested form, with a cycle/depth guard.
+    private static bool ResourcesReachForm(
+        PdfDictionary resources, int target, PdfObjectStore store, HashSet<int> visited, int depth)
+    {
+        if (depth > MaxFormCollectDepth
+            || !resources.TryGetValue(PdfName.XObject, out PdfPrimitive? xv)
+            || store.Resolve(xv) is not PdfDictionary xobjects)
+        {
+            return false;
+        }
+
+        foreach (PdfName name in xobjects.Keys)
+        {
+            if (xobjects[name] is not PdfReference r)
+            {
+                continue;
+            }
+
+            if (r.ObjectId.ObjectNumber == target)
+            {
+                return true;
+            }
+
+            if (visited.Add(r.ObjectId.ObjectNumber)
+                && store.Resolve(r) is PdfStream form && IsForm(form))
+            {
+                PdfDictionary? formResources = ResolveFormResources(form, resources, store);
+                if (formResources is not null
+                    && ResourcesReachForm(formResources, target, store, visited, depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // Returns a copy of a resource dictionary whose path to the target form
+    // (direct, or through nested forms that are themselves copied) is repointed
+    // to copyRef, or false when the target is not reachable. Copies, never
+    // mutates in place, so other placements of the same resources are unchanged.
+    private static bool TryRepointResourcesToForm(
+        PdfDictionary resources, int target, PdfReference copyRef, RedactRun run,
+        List<PdfIndirectObject> allObjects, ref int nextObjectNum, int depth, out PdfDictionary newResources)
+    {
+        newResources = resources;
+        if (depth > MaxFormCollectDepth
+            || !resources.TryGetValue(PdfName.XObject, out PdfPrimitive? xv)
+            || run.Store.Resolve(xv) is not PdfDictionary xobjects)
+        {
+            return false;
+        }
+
+        PdfDictionary? newXObjects = null;
+        foreach (PdfName name in xobjects.Keys)
+        {
+            if (xobjects[name] is not PdfReference r)
+            {
+                continue;
+            }
+
+            if (r.ObjectId.ObjectNumber == target)
+            {
+                newXObjects ??= CopyDictionary(xobjects);
+                newXObjects.Set(name, copyRef);
+            }
+            else if (run.Store.Resolve(r) is PdfStream form && IsForm(form))
+            {
+                PdfDictionary? formResources = ResolveFormResources(form, resources, run.Store);
+                if (formResources is not null
+                    && TryRepointResourcesToForm(
+                        formResources, target, copyRef, run, allObjects, ref nextObjectNum, depth + 1,
+                        out PdfDictionary repointedFormResources))
+                {
+                    int formCopyNum = nextObjectNum++;
+                    PdfDictionary formCopyDict = CopyDictionary(form.Dictionary);
+                    formCopyDict.Set(PdfName.Resources, repointedFormResources);
+                    allObjects.Add(new PdfIndirectObject(
+                        new PdfObjectId(formCopyNum, 0), new PdfStream(formCopyDict, form.RawBytes)));
+                    newXObjects ??= CopyDictionary(xobjects);
+                    newXObjects.Set(name, new PdfReference(new PdfObjectId(formCopyNum, 0)));
+                }
+            }
+        }
+
+        if (newXObjects is null)
+        {
+            return false;
+        }
+
+        newResources = CopyDictionary(resources);
+        newResources.Set(PdfName.XObject, newXObjects);
+        return true;
+    }
+
+    // Repoints the annotations of a page that draw the target form through their
+    // normal appearance (a single /N stream) to a per-annotation copy whose
+    // appearance reaches copyRef, so an annotation on a page that did not redact
+    // the form keeps the form it should show. Returns the new /Annots array, or
+    // false when no annotation draws the target.
+    private static bool TryRepointAnnotationsToForm(
+        PdfDictionary pageDict, int target, PdfReference copyRef, RedactRun run,
+        List<PdfIndirectObject> allObjects, ref int nextObjectNum, out PdfArray newAnnots)
+    {
+        newAnnots = null!;
+        if (!pageDict.TryGetValue(PdfName.Intern("Annots"), out PdfPrimitive? av)
+            || run.Store.Resolve(av) is not PdfArray annots)
+        {
+            return false;
+        }
+
+        PdfDictionary? pageResources = pageDict.TryGetValue(PdfName.Resources, out PdfPrimitive? prv)
+            ? run.Store.Resolve(prv) as PdfDictionary
+            : null;
+
+        List<PdfPrimitive>? items = null;
+        for (int i = 0; i < annots.Count; i++)
+        {
+            if (run.Store.Resolve(annots[i]) is not PdfDictionary annot
+                || !annot.TryGetValue(PdfName.Intern("AP"), out PdfPrimitive? apv)
+                || run.Store.Resolve(apv) is not PdfDictionary ap
+                || !ap.TryGetValue(PdfName.Intern("N"), out PdfPrimitive? nv)
+                || run.Store.Resolve(nv) is not PdfStream apForm)
+            {
+                continue;
+            }
+
+            PdfReference? newN = null;
+            if (nv is PdfReference nr && nr.ObjectId.ObjectNumber == target)
+            {
+                newN = copyRef;
+            }
+            else
+            {
+                PdfDictionary? apResources = ResolveFormResources(apForm, pageResources, run.Store);
+                if (apResources is not null
+                    && TryRepointResourcesToForm(
+                        apResources, target, copyRef, run, allObjects, ref nextObjectNum, 0,
+                        out PdfDictionary newApResources))
+                {
+                    int apCopyNum = nextObjectNum++;
+                    PdfDictionary apCopyDict = CopyDictionary(apForm.Dictionary);
+                    apCopyDict.Set(PdfName.Resources, newApResources);
+                    allObjects.Add(new PdfIndirectObject(
+                        new PdfObjectId(apCopyNum, 0), new PdfStream(apCopyDict, apForm.RawBytes)));
+                    newN = new PdfReference(new PdfObjectId(apCopyNum, 0));
+                }
+            }
+
+            if (newN is null)
+            {
+                continue;
+            }
+
+            PdfDictionary apEntryCopy = CopyDictionary(ap);
+            apEntryCopy.Set(PdfName.Intern("N"), newN);
+            PdfDictionary annotCopy = CopyDictionary(annot);
+            annotCopy.Set(PdfName.Intern("AP"), apEntryCopy);
+            int annotCopyNum = nextObjectNum++;
+            allObjects.Add(new PdfIndirectObject(new PdfObjectId(annotCopyNum, 0), annotCopy));
+
+            if (items is null)
+            {
+                items = new List<PdfPrimitive>(annots.Count);
+                for (int j = 0; j < annots.Count; j++)
+                {
+                    items.Add(annots[j]);
+                }
+            }
+
+            items[i] = new PdfReference(new PdfObjectId(annotCopyNum, 0));
+        }
+
+        if (items is null)
+        {
+            return false;
+        }
+
+        newAnnots = new PdfArray(items.ToArray());
+        return true;
+    }
+
+    // D-516 N-2 / D-522 P-1 / D-526 P-2/P-3: a form drawn on more than one page is
+    // rewritten in place with EVERY redacted page's rectangles, so without this
+    // pass redacting one page would also change the form on the others. Give each
+    // page that draws the form — through its OWN /XObject entry, through a nested
+    // form, or through an annotation's appearance — a copy redacted with ONLY
+    // that page's own rectangles: a page whose rectangles did not touch the form
+    // keeps the original content, and a page that did redact it keeps just its
+    // own redaction — so no page loses content its own rectangles did not change,
+    // and no page keeps a secret it did redact. Copies with identical content are
+    // shared. The aggregate in-place blank stays at the original object number
+    // for any page whose correct result equals it. A placement that still cannot
+    // be isolated (its resources are inherited) falls back to the in-place blank
+    // and is reported through SharedFormsRedactedAcrossPages, so such a page is
+    // never changed silently.
+    private static Dictionary<int, PdfDictionary> IsolateSharedFormsPerPage(
+        PdfDocument document, RedactRun run, List<PdfIndirectObject> allObjects,
+        Dictionary<int, PdfObjectId> pageIds, List<RedactionWork> work, List<PdfDictionary> modifiedPages,
+        Dictionary<int, (PdfDictionary Dict, byte[] Content, List<BlankedImage> Images, PatternUses Uses)> rewrittenForms,
+        HashSet<int> orphanImageCandidates, ref int nextObjectNum)
+    {
+        Dictionary<int, PdfDictionary> copyOnWrite = new Dictionary<int, PdfDictionary>();
+
+        Dictionary<int, int> workByPageObject = new Dictionary<int, int>();
+        for (int i = 0; i < work.Count; i++)
+        {
+            workByPageObject[work[i].PageId.ObjectNumber] = i;
+        }
+
+        foreach (KeyValuePair<int, (PdfDictionary Dict, byte[] Content, List<BlankedImage> Images, PatternUses Uses)> kvp in rewrittenForms)
+        {
+            int objNum = kvp.Key;
+            if (!run.FormsContentRemoved.Contains(objNum)
+                || !run.FormPageSet.TryGetValue(objNum, out HashSet<int>? drawnPages)
+                || drawnPages.Count <= 1)
+            {
+                continue;
+            }
+
+            if (run.Store.ResolveById(new PdfObjectId(objNum, 0)) is not PdfStream original)
+            {
+                continue;
+            }
+
+            byte[] originalContent;
+            try
+            {
+                originalContent = DecodeStream(original, run.Pipeline);
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+
+            // Nothing was removed from the form at all — nothing to isolate.
+            if (BytesEqual(originalContent, kvp.Value.Content))
+            {
+                continue;
+            }
+
+            PdfDictionary? formResources = ResolveFormResources(original, null, run.Store);
+            run.FormContextsByWorkPage.TryGetValue(objNum, out Dictionary<int, List<RedactContext>>? byPage);
+
+            // Dedupe: pages whose per-page result is identical share one copy.
+            List<(byte[] Content, int ObjectNumber)> copies = new List<(byte[] Content, int ObjectNumber)>();
+            bool anyFallback = false;
+
+            foreach (int pageIndex in drawnPages)
+            {
+                if (!pageIds.TryGetValue(pageIndex, out PdfObjectId pageId))
+                {
+                    continue;
+                }
+
+                // What this page should show: the original redacted with ONLY
+                // this page's own rectangles. A page with no rectangles on the
+                // form keeps the original content. Any image this page's own
+                // rectangles partly cover is pixel-blanked into its own copy
+                // (D-524: pass a real list so the part outside the box survives
+                // and the uncovered image is not dropped whole — the O-1 fix);
+                // a null list here would make RewriteContent remove the image
+                // entirely and leave the original bytes in the copy's resources.
+                byte[] pageContent = originalContent;
+                List<BlankedImage> pageImages = new List<BlankedImage>();
+                if (byPage is not null
+                    && workByPageObject.TryGetValue(pageId.ObjectNumber, out int workIndex)
+                    && byPage.TryGetValue(workIndex, out List<RedactContext>? pageContexts)
+                    && pageContexts.Count > 0)
+                {
+                    RedactCounts pageCounts = new RedactCounts();
+                    byte[] perPage = RewriteContent(
+                        originalContent, pageContexts, run, formResources,
+                        System.Array.Empty<PatternRule>(), pageImages, new PatternUses(), pageCounts).Bytes;
+                    if (pageCounts.AnyContentRemoved)
+                    {
+                        pageContent = perPage;
+                    }
+                    else
+                    {
+                        pageImages.Clear();
+                    }
+                }
+
+                // The aggregate in-place blank already carries exactly this
+                // page's result — leave the page pointing at the original object.
+                if (BytesEqual(pageContent, kvp.Value.Content))
+                {
+                    continue;
+                }
+
+                // A work page's object is written from modifiedPages (with its
+                // own content redaction); a page not redacted is written through
+                // the pass-through loop. Repoint the form reference in whichever
+                // one carries this page, so the change actually reaches output.
+                bool isWorkPage = workByPageObject.TryGetValue(pageId.ObjectNumber, out int wi);
+                PdfDictionary pageDict = isWorkPage ? modifiedPages[wi] : document.Pages[pageIndex].Dictionary;
+
+                // Direct: the page's own /XObject names the form. Otherwise the
+                // page may still reach it through a nested form or an annotation's
+                // appearance (D-526 P-2/P-3); a page that reaches it no way we can
+                // isolate (inherited resources) falls back and is warned.
+                bool direct = PageOwnXObjectReferences(pageDict, objNum, run.Store,
+                    out PdfDictionary resources, out PdfDictionary xobjects, out List<PdfName> names);
+                if (!direct && !FormReachableFromPage(pageDict, objNum, run.Store))
+                {
+                    anyFallback = true;
+                    continue;
+                }
+
+                // Dedupe by content only when no image was blanked: the content
+                // bytes then fully determine the copy. When this page blanked an
+                // image, two pages with identical content bytes can still need
+                // different pixels (the blanked region is named in the content
+                // but its pixels live in the copy's resources), so each gets its
+                // own copy rather than sharing one.
+                int copyNum = -1;
+                if (pageImages.Count == 0)
+                {
+                    foreach ((byte[] Content, int ObjectNumber) existing in copies)
+                    {
+                        if (BytesEqual(existing.Content, pageContent))
+                        {
+                            copyNum = existing.ObjectNumber;
+                            break;
+                        }
+                    }
+                }
+
+                if (copyNum < 0)
+                {
+                    copyNum = nextObjectNum++;
+                    PdfDictionary copyDict = CopyDictionary(original.Dictionary);
+                    copyDict.Remove(PdfName.Intern("Filter"));
+                    copyDict.Remove(PdfName.Intern("DecodeParms"));
+                    copyDict.Set(PdfName.Length, pageContent.Length);
+
+                    // Mirror the aggregate path (the loop above at
+                    // PruneUnusedImages + AddBlankedImages): strip from the copy's
+                    // resources every image this page's content no longer draws —
+                    // so a redacted image's original bytes do not survive in the
+                    // copy (D-524 L-1) — then install this page's own blanked
+                    // images under their new names.
+                    PruneUnusedImages(copyDict, formResources, pageContent, run, orphanImageCandidates);
+                    AddBlankedImages(copyDict, formResources, pageImages, run, allObjects, ref nextObjectNum);
+
+                    allObjects.Add(new PdfIndirectObject(new PdfObjectId(copyNum, 0), new PdfStream(copyDict, pageContent)));
+                    copies.Add((pageContent, copyNum));
+                }
+
+                PdfReference copyRef = new PdfReference(new PdfObjectId(copyNum, 0));
+
+                // Modify the work page in place (it is already in allObjects by
+                // reference), or a copy of a non-work page written through the
+                // pass-through loop.
+                PdfDictionary pageTarget = isWorkPage ? modifiedPages[wi] : CopyDictionary(pageDict);
+                bool pageChanged = false;
+
+                if (direct)
+                {
+                    PdfDictionary newResources = CopyDictionary(resources);
+                    PdfDictionary newXObjects = CopyDictionary(xobjects);
+                    foreach (PdfName name in names)
+                    {
+                        newXObjects.Set(name, copyRef);
+                    }
+
+                    newResources.Set(PdfName.XObject, newXObjects);
+                    pageTarget.Set(PdfName.Resources, newResources);
+                    pageChanged = true;
+                }
+                else if (pageTarget.TryGetValue(PdfName.Resources, out PdfPrimitive? prv)
+                    && run.Store.Resolve(prv) is PdfDictionary pageResources
+                    && TryRepointResourcesToForm(
+                        pageResources, objNum, copyRef, run, allObjects, ref nextObjectNum, 0,
+                        out PdfDictionary repointedResources))
+                {
+                    // Nested: the page draws the form only through another form.
+                    pageTarget.Set(PdfName.Resources, repointedResources);
+                    pageChanged = true;
+                }
+
+                // Annotations draw over the page independently of its content, so
+                // repoint them even when the content was handled directly (P-3:
+                // the annotation's appearance would otherwise keep the in-place
+                // blank on a page that did not redact it).
+                if (TryRepointAnnotationsToForm(
+                    pageTarget, objNum, copyRef, run, allObjects, ref nextObjectNum, out PdfArray newAnnots))
+                {
+                    pageTarget.Set(PdfName.Intern("Annots"), newAnnots);
+                    pageChanged = true;
+                }
+
+                if (!pageChanged)
+                {
+                    anyFallback = true;
+                    continue;
+                }
+
+                if (!isWorkPage)
+                {
+                    copyOnWrite[pageId.ObjectNumber] = pageTarget;
+                }
+            }
+
+            if (anyFallback)
+            {
+                run.SharedFormWarnings.Add(string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"Form XObject {objNum} is drawn on {drawnPages.Count} pages; a placement could not be isolated (its resources are inherited, or it is reached only through another form), so redacting it removed content from a page its own rectangles did not change."));
+            }
+        }
+
+        return copyOnWrite;
+    }
+
+    // True when a page has its OWN /Resources whose /XObject names one or more
+    // entries referencing the given object number. Outputs the resolved
+    // resources and /XObject dictionaries and the matching names, so the caller
+    // can copy them and repoint. A page that inherits its resources, or reaches
+    // the object only through a nested form, returns false (not isolable here).
+    private static bool PageOwnXObjectReferences(
+        PdfDictionary pageDict, int objNum, PdfObjectStore store,
+        out PdfDictionary resources, out PdfDictionary xobjects, out List<PdfName> names)
+    {
+        resources = null!;
+        xobjects = null!;
+        names = null!;
+        if (!pageDict.TryGetValue(PdfName.Resources, out PdfPrimitive? rv)
+            || store.Resolve(rv) is not PdfDictionary res
+            || !res.TryGetValue(PdfName.XObject, out PdfPrimitive? xv)
+            || store.Resolve(xv) is not PdfDictionary xo)
+        {
+            return false;
+        }
+
+        List<PdfName> found = new List<PdfName>();
+        foreach (PdfName key in xo.Keys)
+        {
+            if (xo[key] is PdfReference r && r.ObjectId.ObjectNumber == objNum)
+            {
+                found.Add(key);
+            }
+        }
+
+        if (found.Count == 0)
+        {
+            return false;
+        }
+
+        resources = res;
+        xobjects = xo;
+        names = found;
+        return true;
+    }
+
+    private static bool BytesEqual(byte[] a, byte[] b)
+    {
+        if (a.Length != b.Length)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < a.Length; i++)
+        {
+            if (a[i] != b[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     // Rewrites every collected form XObject's content stream in place (same
     // object id), removing in-rect text under any of its placements, and marks
     // the original for exclusion so no unredacted copy survives in the output.
@@ -4693,6 +5923,15 @@ public static class Redactor
                 pageCounts[firstPage].Add(formCounts);
             }
 
+            // RED-07 (3.37.0) / D-516 N-2: the form's content changed. Record it,
+            // so the copy-on-write pass can restore the original for any page that
+            // draws the form but was not itself redacted, and warn only for the
+            // placements it could not isolate.
+            if (formCounts.AnyContentRemoved)
+            {
+                run.FormsContentRemoved.Add(objNum);
+            }
+
             PdfDictionary newDict = CopyDictionary(form.Dictionary);
             newDict.Remove(PdfName.Intern("Filter"));
             newDict.Remove(PdfName.Intern("DecodeParms"));
@@ -4710,6 +5949,150 @@ public static class Redactor
 
         return rewritten;
     }
+
+    // C-2 fail-closed (D-492): a form nested deeper than MaxFormCollectDepth is
+    // not collected or rewritten, so if it is reachable only through that deep
+    // path its content (and everything it invokes) would survive unredacted.
+    // Replace it with an empty content stream so nothing it holds is drawn. A
+    // form also reached within the limit is already rewritten (its redacted
+    // copy is safe), so it is left alone.
+    private static void BlankOverDeepForms(
+        PdfDocument document, RedactRun run, List<PdfIndirectObject> allObjects, HashSet<int> excluded,
+        Dictionary<int, (PdfDictionary Dict, byte[] Content, List<BlankedImage> Images, PatternUses Uses)> rewritten)
+    {
+        // D-499 C-2 (transitive blank): emptying an over-deep boundary form's
+        // own content stream is not enough. The forms nested BELOW it are never
+        // walked (CollectFormDo returns at the depth limit), so they keep their
+        // content, and the boundary form's copied /Resources still points at
+        // them — so a viewer never draws them (clean to Poppler/MuPDF) but the
+        // plaintext is trivially recoverable from the object. Expand the blank
+        // set to every form reachable ONLY through a blanked form, guarded by
+        // OnlyInvokerOf so a form shared with an in-limit path is never damaged.
+        // Fail closed: if the walk hits its budget or a cycle, blank what it
+        // reached and warn.
+        HashSet<int> toBlank = ExpandOverDeepBlankSet(document, run);
+
+        foreach (int objNum in toBlank)
+        {
+            if (rewritten.ContainsKey(objNum) || excluded.Contains(objNum))
+            {
+                continue;
+            }
+
+            if (run.Store.ResolveById(new PdfObjectId(objNum, 0)) is not PdfStream form)
+            {
+                continue;
+            }
+
+            PdfDictionary newDict = CopyDictionary(form.Dictionary);
+            newDict.Remove(PdfName.Intern("Filter"));
+            newDict.Remove(PdfName.Intern("DecodeParms"));
+            // The content is gone, so its resources (which still reference the
+            // now-blanked descendants) must go too — otherwise the object graph
+            // keeps a live path to them. An empty form needs no resources.
+            newDict.Remove(PdfName.Intern("Resources"));
+            newDict.Set(PdfName.Length, 0);
+            allObjects.Add(new PdfIndirectObject(new PdfObjectId(objNum, 0), new PdfStream(newDict, System.Array.Empty<byte>())));
+            excluded.Add(objNum);
+            PdfWorkScope.ReportWarning(new PdfWarning(
+                PdfWarningKind.ContentOperatorSkipped,
+                null,
+                "Redactor",
+                "Form XObject " + objNum.ToString(CultureInfo.InvariantCulture)
+                + " is nested deeper than the safe redaction depth; it was blanked to prevent an unredacted leak."));
+        }
+    }
+
+    // Budget for the transitive over-deep blank walk (D-499 C-2). A real
+    // nesting is a handful deep; this only guards against a pathological or
+    // cyclic resource graph. On exhaustion the walk fails closed.
+    private const int MaxOverDeepBlankNodes = 4096;
+
+    // Grows run.FormsToBlank to the set of forms reachable only through an
+    // over-deep (blanked) form: a child form named in a blanked form's
+    // /Resources /XObject is itself blanked when OnlyInvokerOf confirms it is
+    // private to that form. Visited set breaks cycles; a budget or a resolve it
+    // cannot follow fails closed (the reached set is still blanked, with a
+    // warning).
+    private static HashSet<int> ExpandOverDeepBlankSet(PdfDocument document, RedactRun run)
+    {
+        HashSet<int> toBlank = new HashSet<int>(run.FormsToBlank);
+        Queue<int> queue = new Queue<int>(run.FormsToBlank);
+        int budget = MaxOverDeepBlankNodes;
+        bool budgetHit = false;
+
+        while (queue.Count > 0)
+        {
+            if (budget-- <= 0)
+            {
+                budgetHit = true;
+                break;
+            }
+
+            int objNum = queue.Dequeue();
+            if (run.Store.ResolveById(new PdfObjectId(objNum, 0)) is not PdfStream form
+                || Get(form.Dictionary, "Resources") is not PdfPrimitive resourcesRef
+                || run.Store.Resolve(resourcesRef) is not PdfDictionary resources
+                || Get(resources, "XObject") is not PdfPrimitive xobjectsRef
+                || run.Store.Resolve(xobjectsRef) is not PdfDictionary xobjects)
+            {
+                continue;
+            }
+
+            foreach (PdfName key in xobjects.Keys)
+            {
+                if (xobjects[key] is not PdfReference reference)
+                {
+                    continue;
+                }
+
+                int childNum = reference.ObjectId.ObjectNumber;
+                if (toBlank.Contains(childNum))
+                {
+                    continue;
+                }
+
+                if (run.Store.ResolveById(reference.ObjectId) is not PdfStream childForm || !IsForm(childForm))
+                {
+                    continue;
+                }
+
+                // OnlyInvokerOf guard: blank the child only when this blanked
+                // form's resources are its sole invoker, so a form also reached
+                // through an in-limit path is never damaged.
+                if (OnlyInvokerOf(document, run, childNum, resources))
+                {
+                    toBlank.Add(childNum);
+                    queue.Enqueue(childNum);
+                }
+                else
+                {
+                    // Spared (another resource dictionary also names it). Its
+                    // path through this chain is now blanked, so if nothing
+                    // else DRAWS it, a leftover resource entry keeps its
+                    // plaintext reachable (D-516 N-1 / D-520 D-1). Recorded so
+                    // DropUndrawnDrawables can consider only these.
+                    run.OverDeepSparedChildren.Add(childNum);
+                }
+            }
+        }
+
+        if (budgetHit)
+        {
+            PdfWorkScope.ReportWarning(new PdfWarning(
+                PdfWarningKind.ContentOperatorSkipped,
+                null,
+                "Redactor",
+                "The over-deep form blank walk hit its node budget; the forms reached so far were blanked (fail-closed)."));
+        }
+
+        return toBlank;
+    }
+
+    // Reads a dictionary entry directly (no resolver) — the small local helper
+    // the font/width readers use; here for a form's /Resources and /XObject.
+    private static PdfPrimitive? Get(PdfDictionary dict, string key) =>
+        dict.TryGetValue(PdfName.Intern(key), out PdfPrimitive? value) ? value : null;
 
     // True when every resource dictionary in the document that names the
     // form (pages' effective resources, and the resources of forms,
@@ -5171,6 +6554,539 @@ public static class Redactor
         if (resourcesCopy is not null)
         {
             container.Set(PdfName.Resources, resourcesCopy);
+        }
+    }
+
+    // D-516 N-1 / D-520 D-1: drops resource entries that point at a FORM the
+    // over-deep blank path spared this run (run.OverDeepSparedChildren) when the
+    // output draws that form nowhere and uses it for nothing else, so the
+    // trailer sweep can remove the orphaned object and the plaintext it still
+    // holds. This closes the case the per-page prune (which runs only on
+    // redacted pages and only removes unused images) and the targeted
+    // blank-expansion both miss: an over-deep chain's shared leaf, kept alive by
+    // an undrawn /XObject entry on the same page or on a page that was not
+    // redacted. Restricting the candidates to spared children keeps the pass
+    // from touching a form drawn through any other scope (a Type 3 glyph, an
+    // untyped page, a resource-less appearance stream) or a form merely unused
+    // on a page nobody redacted. A spared form drawn anywhere, or referenced as
+    // a soft mask, group or any other non-drawing use, is kept.
+    private static void DropUndrawnDrawables(List<PdfIndirectObject> objects, RedactRun run)
+    {
+        Dictionary<int, PdfPrimitive> byNumber = new Dictionary<int, PdfPrimitive>(objects.Count);
+        foreach (PdfIndirectObject obj in objects)
+        {
+            byNumber[obj.Id.ObjectNumber] = obj.Value;
+        }
+
+        // D-520 D-1: consider ONLY the form XObjects the over-deep blank path
+        // spared in this run (the original leaf/subtree of a chain it blanked,
+        // kept because another resource dictionary also named it). Those are the
+        // only forms whose sole drawing path the redactor just removed, so only
+        // they can be kept reachable by a leftover undrawn entry. Any other form
+        // — drawn through a Type 3 glyph, an untyped page, a resource-less
+        // appearance stream, or merely unused on a page nobody redacted — is
+        // never touched by this pass. Undrawn images keep their existing
+        // shared-page handling (the per-scope image prune and the sweep).
+        if (run.OverDeepSparedChildren.Count == 0)
+        {
+            return;
+        }
+
+        HashSet<int> drawables = new HashSet<int>();
+        foreach (PdfIndirectObject obj in objects)
+        {
+            if (run.OverDeepSparedChildren.Contains(obj.Id.ObjectNumber)
+                && obj.Value is PdfStream stream
+                && stream.Dictionary.TryGetValue(PdfName.Subtype, out PdfPrimitive? st)
+                && st is PdfName sn && sn.Value == "Form")
+            {
+                drawables.Add(obj.Id.ObjectNumber);
+            }
+        }
+
+        if (drawables.Count == 0)
+        {
+            return;
+        }
+
+        // Objects that are the dictionary named by an /XObject entry: their own
+        // entries are resource slots, even when that dictionary is indirect.
+        HashSet<int> xobjectDictObjects = new HashSet<int>();
+        foreach (PdfIndirectObject obj in objects)
+        {
+            CollectXObjectDictObjects(obj.Value, xobjectDictObjects, 0);
+        }
+
+        // Classify every reference: reached through an /XObject resource slot,
+        // or used for anything else (a mask, a group, a name tree, and so on).
+        HashSet<int> inXObjectSlot = new HashSet<int>();
+        HashSet<int> otherReference = new HashSet<int>();
+        foreach (PdfIndirectObject obj in objects)
+        {
+            PdfWorkScope.ThrowIfCancellationRequested();
+            if (obj.Value is PdfDictionary indirectXo && xobjectDictObjects.Contains(obj.Id.ObjectNumber))
+            {
+                foreach (PdfName key in indirectXo.Keys)
+                {
+                    ClassifyReferences(indirectXo[key], true, inXObjectSlot, otherReference, 0);
+                }
+            }
+            else
+            {
+                ClassifyReferences(obj.Value, false, inXObjectSlot, otherReference, 0);
+            }
+        }
+
+        // Which drawables the output's content actually paints.
+        HashSet<int> drawn = new HashSet<int>();
+        foreach (PdfIndirectObject obj in objects)
+        {
+            PdfWorkScope.ThrowIfCancellationRequested();
+            CollectDrawnInScope(obj.Value, byNumber, run.Pipeline, drawn);
+        }
+
+        HashSet<int> removeNumbers = new HashSet<int>();
+        foreach (int number in drawables)
+        {
+            if (!drawn.Contains(number)
+                && inXObjectSlot.Contains(number)
+                && !otherReference.Contains(number))
+            {
+                removeNumbers.Add(number);
+            }
+        }
+
+        if (removeNumbers.Count == 0)
+        {
+            return;
+        }
+
+        foreach (PdfIndirectObject obj in objects)
+        {
+            if (obj.Value is PdfDictionary indirectXo && xobjectDictObjects.Contains(obj.Id.ObjectNumber))
+            {
+                DropEntries(indirectXo, removeNumbers);
+            }
+            else
+            {
+                DropUndrawnEntries(obj.Value, removeNumbers, 0);
+            }
+        }
+    }
+
+    // Object numbers that are the dictionary named by an /XObject key through
+    // an indirect reference (so their entries are resource slots, scanned by
+    // the caller against that object's own number).
+    private static void CollectXObjectDictObjects(PdfPrimitive value, HashSet<int> into, int depth)
+    {
+        if (depth > 128)
+        {
+            return;
+        }
+
+        switch (value)
+        {
+            case PdfDictionary d:
+                foreach (PdfName key in d.Keys)
+                {
+                    PdfPrimitive child = d[key];
+                    if (key.Value == "XObject" && child is PdfReference r)
+                    {
+                        into.Add(r.ObjectId.ObjectNumber);
+                    }
+
+                    CollectXObjectDictObjects(child, into, depth + 1);
+                }
+
+                break;
+            case PdfArray a:
+                for (int i = 0; i < a.Count; i++)
+                {
+                    CollectXObjectDictObjects(a[i], into, depth + 1);
+                }
+
+                break;
+            case PdfStream s:
+                CollectXObjectDictObjects(s.Dictionary, into, depth + 1);
+                break;
+        }
+    }
+
+    // Records every reference as reached through an /XObject resource slot or
+    // otherwise. An inline /XObject dictionary's entries count as slots; an
+    // indirect one is handled by the caller against the holder's own number.
+    private static void ClassifyReferences(
+        PdfPrimitive value, bool inXObjectSlot, HashSet<int> slot, HashSet<int> other, int depth)
+    {
+        if (depth > 128)
+        {
+            return;
+        }
+
+        switch (value)
+        {
+            case PdfReference r:
+                if (inXObjectSlot)
+                {
+                    slot.Add(r.ObjectId.ObjectNumber);
+                }
+                else
+                {
+                    other.Add(r.ObjectId.ObjectNumber);
+                }
+
+                break;
+            case PdfDictionary d:
+                foreach (PdfName key in d.Keys)
+                {
+                    PdfPrimitive child = d[key];
+                    if (key.Value == "XObject" && child is PdfDictionary xo)
+                    {
+                        foreach (PdfName xk in xo.Keys)
+                        {
+                            ClassifyReferences(xo[xk], true, slot, other, depth + 2);
+                        }
+                    }
+                    else
+                    {
+                        ClassifyReferences(child, false, slot, other, depth + 1);
+                    }
+                }
+
+                break;
+            case PdfArray a:
+                for (int i = 0; i < a.Count; i++)
+                {
+                    ClassifyReferences(a[i], inXObjectSlot, slot, other, depth + 1);
+                }
+
+                break;
+            case PdfStream s:
+                ClassifyReferences(s.Dictionary, false, slot, other, depth + 1);
+                break;
+        }
+    }
+
+    // Adds, to the drawn set, the XObjects painted by one content scope: a
+    // page (with its effective, possibly inherited, resources), a form or
+    // tiling pattern (a stream with its own /Resources), or a Type 3 font
+    // (its glyph procedures drawing with the font's resources).
+    private static void CollectDrawnInScope(
+        PdfPrimitive value, Dictionary<int, PdfPrimitive> byNumber, FilterPipeline pipeline, HashSet<int> drawn)
+    {
+        if (value is PdfStream stream
+            && stream.Dictionary.TryGetValue(PdfName.Resources, out PdfPrimitive? sres)
+            && ResolveLocal(sres, byNumber) is PdfDictionary sresDict
+            && XObjectsOf(sresDict, byNumber) is PdfDictionary sxo)
+        {
+            byte[] content;
+            try
+            {
+                content = DecodeStream(stream, pipeline);
+            }
+            catch (Exception)
+            {
+                AddAllDrawableTargets(sxo, drawn);
+                return;
+            }
+
+            ScanDrawn(content, sxo, byNumber, pipeline, drawn);
+            return;
+        }
+
+        if (value is not PdfDictionary dict
+            || !dict.TryGetValue(PdfName.Type, out PdfPrimitive? t) || t is not PdfName tn)
+        {
+            return;
+        }
+
+        if (tn.Value == "Page"
+            && EffectiveResources(dict, byNumber) is PdfDictionary presDict
+            && XObjectsOf(presDict, byNumber) is PdfDictionary pxo)
+        {
+            byte[] content;
+            try
+            {
+                content = DecodePageContent(dict, byNumber, pipeline);
+            }
+            catch (Exception)
+            {
+                AddAllDrawableTargets(pxo, drawn);
+                return;
+            }
+
+            ScanDrawn(content, pxo, byNumber, pipeline, drawn);
+            return;
+        }
+
+        if (tn.Value == "Font"
+            && dict.TryGetValue(PdfName.Subtype, out PdfPrimitive? fst) && fst is PdfName fsn && fsn.Value == "Type3"
+            && dict.TryGetValue(PdfName.Resources, out PdfPrimitive? fres)
+            && ResolveLocal(fres, byNumber) is PdfDictionary fresDict
+            && XObjectsOf(fresDict, byNumber) is PdfDictionary fxo
+            && dict.TryGetValue(PdfName.Intern("CharProcs"), out PdfPrimitive? cp)
+            && ResolveLocal(cp, byNumber) is PdfDictionary charProcs)
+        {
+            try
+            {
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    foreach (PdfName key in charProcs.Keys)
+                    {
+                        if (ResolveLocal(charProcs[key], byNumber) is PdfStream proc)
+                        {
+                            byte[] decoded = DecodeStream(proc, pipeline);
+                            ms.Write(decoded, 0, decoded.Length);
+                            ms.WriteByte((byte)'\n');
+                        }
+                    }
+
+                    ScanDrawn(ms.ToArray(), fxo, byNumber, pipeline, drawn);
+                }
+            }
+            catch (Exception)
+            {
+                AddAllDrawableTargets(fxo, drawn);
+            }
+        }
+    }
+
+    // The /XObject dictionary of a resources dictionary, resolved, or null.
+    private static PdfDictionary? XObjectsOf(PdfDictionary resources, Dictionary<int, PdfPrimitive> byNumber)
+    {
+        if (resources.TryGetValue(PdfName.XObject, out PdfPrimitive? xv)
+            && ResolveLocal(xv, byNumber) is PdfDictionary xo)
+        {
+            return xo;
+        }
+
+        return null;
+    }
+
+    // A page's effective resources: its own, or the nearest /Parent that has
+    // them, resolved within the output's objects.
+    private static PdfDictionary? EffectiveResources(PdfDictionary page, Dictionary<int, PdfPrimitive> byNumber)
+    {
+        PdfDictionary current = page;
+        for (int depth = 0; depth < 64; depth++)
+        {
+            if (current.TryGetValue(PdfName.Resources, out PdfPrimitive? res)
+                && ResolveLocal(res, byNumber) is PdfDictionary resolved)
+            {
+                return resolved;
+            }
+
+            if (!current.TryGetValue(PdfName.Intern("Parent"), out PdfPrimitive? parent)
+                || ResolveLocal(parent, byNumber) is not PdfDictionary parentDict)
+            {
+                return null;
+            }
+
+            current = parentDict;
+        }
+
+        return null;
+    }
+
+    // Resolves a value through indirect references within the output's objects.
+    private static PdfPrimitive? ResolveLocal(PdfPrimitive? value, Dictionary<int, PdfPrimitive> byNumber)
+    {
+        int hops = 0;
+        while (value is PdfReference r && hops < 32)
+        {
+            if (!byNumber.TryGetValue(r.ObjectId.ObjectNumber, out PdfPrimitive? next))
+            {
+                return null;
+            }
+
+            value = next;
+            hops++;
+        }
+
+        return value;
+    }
+
+    // Concatenates and decodes a page's content streams from the output.
+    private static byte[] DecodePageContent(
+        PdfDictionary page, Dictionary<int, PdfPrimitive> byNumber, FilterPipeline pipeline)
+    {
+        if (!page.TryGetValue(PdfName.Contents, out PdfPrimitive? contents))
+        {
+            return Array.Empty<byte>();
+        }
+
+        PdfPrimitive? resolved = ResolveLocal(contents, byNumber);
+        if (resolved is PdfStream stream)
+        {
+            return DecodeStream(stream, pipeline);
+        }
+
+        if (resolved is PdfArray array)
+        {
+            using (MemoryStream ms = new MemoryStream())
+            {
+                for (int i = 0; i < array.Count; i++)
+                {
+                    if (ResolveLocal(array[i], byNumber) is PdfStream s)
+                    {
+                        byte[] decoded = DecodeStream(s, pipeline);
+                        ms.Write(decoded, 0, decoded.Length);
+                        ms.WriteByte(32);
+                    }
+                }
+
+                return ms.ToArray();
+            }
+        }
+
+        return Array.Empty<byte>();
+    }
+
+    // Adds every drawable an /XObject dictionary names: used when a scope's
+    // content cannot be decoded, so nothing it might draw is dropped.
+    private static void AddAllDrawableTargets(PdfDictionary xobjects, HashSet<int> drawn)
+    {
+        foreach (PdfName key in xobjects.Keys)
+        {
+            if (xobjects[key] is PdfReference r)
+            {
+                drawn.Add(r.ObjectId.ObjectNumber);
+            }
+        }
+    }
+
+    // Marks the XObjects a content stream paints with Do, following forms that
+    // draw through the invoker's resources (those without their own).
+    private static void ScanDrawn(
+        byte[] content, PdfDictionary xobjects, Dictionary<int, PdfPrimitive> byNumber,
+        FilterPipeline pipeline, HashSet<int> drawn)
+    {
+        ScanDrawnCore(content, xobjects, byNumber, pipeline, drawn, new HashSet<int>(), 0);
+    }
+
+    private static void ScanDrawnCore(
+        byte[] content, PdfDictionary xobjects, Dictionary<int, PdfPrimitive> byNumber,
+        FilterPipeline pipeline, HashSet<int> drawn, HashSet<int> visited, int depth)
+    {
+        if (depth > 64)
+        {
+            AddAllDrawableTargets(xobjects, drawn);
+            return;
+        }
+
+        using MemoryStream input = new MemoryStream(content);
+        using PdfTokenizer tok = new PdfTokenizer(input);
+        string? lastName = null;
+        while (true)
+        {
+            PdfToken t = tok.Read();
+            if (t.IsEndOfStream)
+            {
+                break;
+            }
+
+            if (t.Type == PdfTokenType.Name)
+            {
+                lastName = DecodeNameText(t.RawText);
+                continue;
+            }
+
+            if (t.Type == PdfTokenType.Keyword && t.RawText == "BI")
+            {
+                SkipInlineImage(tok, content);
+                lastName = null;
+                continue;
+            }
+
+            if (t.Type == PdfTokenType.Keyword && t.RawText == "Do" && lastName is not null
+                && xobjects.TryGetValue(PdfName.Intern(lastName), out PdfPrimitive? xref)
+                && xref is PdfReference formRef)
+            {
+                int number = formRef.ObjectId.ObjectNumber;
+                drawn.Add(number);
+                if (byNumber.TryGetValue(number, out PdfPrimitive? resolved)
+                    && resolved is PdfStream form
+                    && form.Dictionary.TryGetValue(PdfName.Subtype, out PdfPrimitive? fst)
+                    && fst is PdfName fsn && fsn.Value == "Form"
+                    && !form.Dictionary.ContainsKey(PdfName.Resources)
+                    && visited.Add(number))
+                {
+                    byte[] formContent;
+                    try
+                    {
+                        formContent = DecodeStream(form, pipeline);
+                    }
+                    catch (Exception)
+                    {
+                        lastName = null;
+                        continue;
+                    }
+
+                    ScanDrawnCore(formContent, xobjects, byNumber, pipeline, drawn, visited, depth + 1);
+                }
+            }
+
+            if (t.Type == PdfTokenType.Keyword)
+            {
+                lastName = null;
+            }
+        }
+    }
+
+    // Removes, from every inline /XObject dictionary within a value, the
+    // entries that point at an object scheduled for removal.
+    private static void DropUndrawnEntries(PdfPrimitive value, HashSet<int> remove, int depth)
+    {
+        if (depth > 128)
+        {
+            return;
+        }
+
+        switch (value)
+        {
+            case PdfDictionary d:
+                if (d.TryGetValue(PdfName.XObject, out PdfPrimitive? xv) && xv is PdfDictionary xo)
+                {
+                    DropEntries(xo, remove);
+                }
+
+                foreach (PdfName key in d.Keys)
+                {
+                    DropUndrawnEntries(d[key], remove, depth + 1);
+                }
+
+                break;
+            case PdfArray a:
+                for (int i = 0; i < a.Count; i++)
+                {
+                    DropUndrawnEntries(a[i], remove, depth + 1);
+                }
+
+                break;
+            case PdfStream s:
+                DropUndrawnEntries(s.Dictionary, remove, depth + 1);
+                break;
+        }
+    }
+
+    private static void DropEntries(PdfDictionary xobjects, HashSet<int> remove)
+    {
+        List<PdfName>? drop = null;
+        foreach (PdfName key in xobjects.Keys)
+        {
+            if (xobjects[key] is PdfReference r && remove.Contains(r.ObjectId.ObjectNumber))
+            {
+                drop ??= new List<PdfName>();
+                drop.Add(key);
+            }
+        }
+
+        if (drop is not null)
+        {
+            foreach (PdfName key in drop)
+            {
+                xobjects.Remove(key);
+            }
         }
     }
 
@@ -5785,24 +7701,31 @@ public static class Redactor
 
     private static Dictionary<int, PdfObjectId> BuildPageIdMap(PdfDocument document)
     {
-        Dictionary<int, PdfObjectId> map = new Dictionary<int, PdfObjectId>();
-        int idx = 0;
-
+        // D-526 N-9: map each page index to its object id using the SAME
+        // page-tree walk the renderer uses (document.Pages), by reference
+        // identity against the loaded objects. Earlier this scanned the object
+        // list for /Type /Page in object order, which (a) silently skipped a
+        // page whose dictionary omits the required /Type /Page — leaving its
+        // content un-redacted and unreported — and (b) could mis-map the index
+        // when object order differed from page order. PreloadAllObjects has
+        // already forced every page dictionary into the object cache.
+        Dictionary<PdfDictionary, PdfObjectId> byDictionary =
+            new Dictionary<PdfDictionary, PdfObjectId>(ReferenceEqualityComparer.Instance);
         foreach (PdfIndirectObject obj in document.Objects.Objects)
         {
-            if (obj.Value is not PdfDictionary dict)
+            if (obj.Value is PdfDictionary dict && !byDictionary.ContainsKey(dict))
             {
-                continue;
+                byDictionary[dict] = obj.Id;
             }
+        }
 
-            if (!dict.TryGetValue(PdfName.Type, out PdfPrimitive? typePrim))
+        Dictionary<int, PdfObjectId> map = new Dictionary<int, PdfObjectId>();
+        int pageCount = document.PageCount;
+        for (int i = 0; i < pageCount; i++)
+        {
+            if (byDictionary.TryGetValue(document.Pages[i].Dictionary, out PdfObjectId id))
             {
-                continue;
-            }
-
-            if (typePrim is PdfName typeName && typeName.Value == "Page")
-            {
-                map[idx++] = obj.Id;
+                map[i] = id;
             }
         }
 
@@ -6583,7 +8506,7 @@ public static class Redactor
             || resources is null
             || !resources.TryGetValue(PdfName.Intern("Shading"), out PdfPrimitive? sv)
             || store.Resolve(sv) is not PdfDictionary shadings
-            || !shadings.TryGetValue(PdfName.Intern(operands[^1].RawText), out PdfPrimitive? entry))
+            || !shadings.TryGetValue(PdfName.Intern(DecodeNameText(operands[^1].RawText)), out PdfPrimitive? entry))
         {
             return 0;
         }
@@ -7009,10 +8932,57 @@ internal sealed class RedactRun
     public Dictionary<int, List<RedactContext>> FormInvocations { get; } = new();
 
     /// <summary>
+    /// Form XObjects nested deeper than <c>MaxFormCollectDepth</c>, reached only
+    /// through that over-deep path. They are blanked rather than left unredacted
+    /// (C-2 fail-closed, D-492).
+    /// </summary>
+    public HashSet<int> FormsToBlank { get; } = new();
+
+    /// <summary>
+    /// Form XObjects named in a blanked over-deep form's resources that were
+    /// NOT themselves blanked (another resource dictionary also names them, so
+    /// <c>OnlyInvokerOf</c> was false) — D-516 N-1 / D-520 D-1. Their only
+    /// drawing path was the chain the redactor just blanked, so a leftover
+    /// resource entry that no content draws (same page, or a page not redacted)
+    /// keeps their plaintext reachable. The copy-of-undrawn sweep (DropUndrawnDrawables)
+    /// considers only these, so forms drawn through other scopes are never touched.
+    /// </summary>
+    public HashSet<int> OverDeepSparedChildren { get; } = new();
+
+    /// <summary>
+    /// Form object number to the set of pages it is drawn on (3.37.0, RED-07).
+    /// A form shared across more than one page is rewritten in place, so
+    /// redacting it under one page affects its content everywhere.
+    /// </summary>
+    public Dictionary<int, HashSet<int>> FormPageSet { get; } = new();
+
+    /// <summary>
+    /// Warnings that a shared form XObject was redacted across all its pages
+    /// (3.37.0, RED-07), surfaced on <c>RedactionReport</c>.
+    /// </summary>
+    public List<string> SharedFormWarnings { get; } = new();
+
+    /// <summary>
     /// Form object number to its redacted content, once rewritten; resource
     /// pruning reads a rewritten form's uses from this, not the original.
     /// </summary>
     public Dictionary<int, byte[]> RewrittenForms { get; } = new();
+
+    /// <summary>
+    /// Form object numbers whose content a redaction changed (D-516 N-2). The
+    /// copy-on-write pass restores the original for any page that draws such a
+    /// form but was not itself redacted.
+    /// </summary>
+    public HashSet<int> FormsContentRemoved { get; } = new();
+
+    /// <summary>
+    /// Form object number → work-page index → the redaction contexts that
+    /// page's OWN rectangles contribute to that form (D-522 P-1). Lets the
+    /// per-page copy-on-write pass redact each page's copy of a shared form with
+    /// only its own rectangles, so a page keeps content its own rectangles never
+    /// touched. Captured serially during form collection.
+    /// </summary>
+    public Dictionary<int, Dictionary<int, List<RedactContext>>> FormContextsByWorkPage { get; } = new();
 
     /// <summary>
     /// For a form without its own /Resources: the resources of the content

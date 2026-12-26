@@ -4,6 +4,7 @@
 
 using System;
 using System.Collections.Generic;
+using Chuvadi.Pdf.Graphics;
 using PdfBlendMode = Chuvadi.Pdf.Rendering.DisplayList.PdfBlendMode;
 
 namespace Chuvadi.Pdf.Rendering.Raster;
@@ -75,4 +76,48 @@ public abstract class RenderOp
     /// null when no soft mask is in effect.
     /// </summary>
     public RasterSoftMaskInfo? SoftMask { get; init; }
+
+    /// <summary>
+    /// Gets whether this op was painted under <c>/AIS true</c> (alpha-is-shape,
+    /// PDF §11.3.7.3): its constant alpha and soft mask count as shape, not
+    /// opacity. Consumed only by shape-engaged group compositing (#68 cp39);
+    /// ignored on the ordinary paint path. Since 3.37.0. Default false.
+    /// </summary>
+    public bool AlphaIsShape { get; init; }
+
+    /// <summary>
+    /// Gets this op's constant opacity (<c>ca</c>/<c>CA</c> × group alpha),
+    /// carried separately from the colour for shape-engaged group compositing
+    /// (#68 cp39) so native colour (e.g. CMYK) and opacity are not conflated.
+    /// On the ordinary paint path opacity is folded into the colour and this
+    /// stays 1. Since 3.37.0. Default 1.
+    /// </summary>
+    public double Opacity { get; init; } = 1.0;
+
+    /// <summary>
+    /// Gets whether this op is painted with overprint on (ExtGState <c>/OP</c> for
+    /// strokes, <c>/op</c> for fills, PDF §8.6.3). When true, in a CMYK-composited
+    /// path the colorants this op does not paint are left at the backdrop value
+    /// rather than knocked out. Consumed only by CMYK compositing; ignored on the
+    /// ordinary RGB paint path. Since 3.37.0. Default false.
+    /// </summary>
+    public bool Overprint { get; init; }
+
+    /// <summary>
+    /// Gets the overprint mode (ExtGState <c>/OPM</c>, PDF §8.6.3.2): 0 (a colorant
+    /// is painted when the source colour space specifies it) or 1 ("nonzero
+    /// overprint" — a colorant whose source value is 0 is also left at the
+    /// backdrop). Only meaningful when <see cref="Overprint"/> is true. Default 0.
+    /// </summary>
+    public int OverprintMode { get; init; }
+
+    /// <summary>
+    /// Gets the colour to use for the RGB page deposit when it was resolved through
+    /// an ICC profile (3.37.0, #61): for a CMYK fill, stroke or glyph whose colour
+    /// space is ICC-based, the profiled sRGB, pre-computed once at emit. Null when
+    /// no ICC conversion applies, in which case the deposit uses the op's own
+    /// (device) colour. The native CMYK colour stays on the op regardless, so the
+    /// CMYK-group compositing path is unaffected.
+    /// </summary>
+    public ColorF? DisplayRgb { get; init; }
 }

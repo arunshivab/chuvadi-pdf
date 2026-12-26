@@ -10,7 +10,7 @@ using Chuvadi.Pdf.Graphics;
 namespace Chuvadi.Pdf.Operations;
 
 /// <summary>
-/// One stamp for <see cref="PageStamper.PlaceMany"/>: a source page drawn onto
+/// One stamp for <see cref="PageStamper.PlaceMany(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Operations.StampRequest})"/>: a source page drawn onto
 /// a target page under an affine transform, over or under the existing
 /// content, at a constant opacity.
 /// </summary>

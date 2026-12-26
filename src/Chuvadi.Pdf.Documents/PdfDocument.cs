@@ -46,6 +46,10 @@ namespace Chuvadi.Pdf.Documents;
 /// </remarks>
 public sealed class PdfDocument : IDisposable
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public void Save(Stream output, EncryptionOptions? encryption) => Save(output, encryption, false, false);
+
     private readonly PdfReader _reader;
     private OptionalContentVisibility? _defaultOptionalContent;
     private PdfPageCollection? _pages;
@@ -544,7 +548,8 @@ public sealed class PdfDocument : IDisposable
                     () => StructTreeRoot,
                     () => ResolveCatalogDictionary("AcroForm"),
                     _reader.AddWarningOnce,
-                    _walkPageTreeIfLooped);
+                    _walkPageTreeIfLooped,
+                    DeclaredObjectCeiling());
             }
 
             return _pages;
@@ -553,6 +558,23 @@ public sealed class PdfDocument : IDisposable
 
     /// <summary>Gets the total number of pages.</summary>
     public int PageCount => Pages.Count;
+
+    // IO-02 (3.37.0, D-434): the trailer /Size is the number of indirect
+    // objects the file declares; no page tree can hold more leaves than that,
+    // so it is the ceiling the page collection uses to reject an implausibly
+    // large /Count. 0 means "unknown" (missing or unreadable /Size) — the
+    // collection then skips the check and trusts /Count as before.
+    private int DeclaredObjectCeiling()
+    {
+        if (_reader.Trailer.TryGetValue(PdfName.Intern("Size"), out PdfPrimitive? size)
+            && _reader.Objects.Resolve(size ?? PdfNull.Value) is PdfInteger value
+            && value.Value > 0)
+        {
+            return value.Value;
+        }
+
+        return 0;
+    }
 
     // Default-configuration layer visibility, built once on first use.
     private OptionalContentVisibility DefaultOptionalContent
@@ -670,6 +692,68 @@ public sealed class PdfDocument : IDisposable
     /// Gets the raw trailer dictionary.
     /// </summary>
     public PdfDictionary Trailer => _reader.Trailer;
+
+    private PdfStream? _cmykOutputIntentProfile;
+    private bool _cmykOutputIntentResolved;
+
+    /// <summary>
+    /// Gets the ICC profile stream of the document's CMYK output intent — the
+    /// first <c>/OutputIntents</c> entry whose <c>/DestOutputProfile</c> is a
+    /// 4-component (CMYK) profile — or null when the document declares none
+    /// (PDF 32000-1:2008 §14.11.5). Renderers convert DeviceCMYK through this
+    /// profile when present (3.37.0, #61). Resolved once and cached; a missing
+    /// Catalog or a non-CMYK/absent profile yields null rather than throwing.
+    /// </summary>
+    public PdfStream? CmykOutputIntentProfile
+    {
+        get
+        {
+            if (_cmykOutputIntentResolved)
+            {
+                return _cmykOutputIntentProfile;
+            }
+
+            _cmykOutputIntentProfile = ResolveCmykOutputIntentProfile();
+            _cmykOutputIntentResolved = true;
+            return _cmykOutputIntentProfile;
+        }
+    }
+
+    private PdfStream? ResolveCmykOutputIntentProfile()
+    {
+        PdfDictionary catalog;
+        try
+        {
+            catalog = Catalog;
+        }
+        catch (PdfCorruptionException)
+        {
+            return null;
+        }
+
+        if (!catalog.TryGetValue(PdfName.Intern("OutputIntents"), out PdfPrimitive? intentsRef)
+            || Objects.Resolve(intentsRef) is not PdfArray intents)
+        {
+            return null;
+        }
+
+        foreach (PdfPrimitive entry in intents)
+        {
+            if (Objects.Resolve(entry) is not PdfDictionary dict
+                || !dict.TryGetValue(PdfName.Intern("DestOutputProfile"), out PdfPrimitive? profileRef)
+                || Objects.Resolve(profileRef) is not PdfStream profile)
+            {
+                continue;
+            }
+
+            if (profile.Dictionary.GetNumber(PdfName.Intern("N"), 0) == 4)
+            {
+                return profile;
+            }
+        }
+
+        return null;
+    }
 
     /// <summary>
     /// Gets the document's linearization parameter dictionary, or null when the
@@ -805,6 +889,150 @@ public sealed class PdfDocument : IDisposable
     }
 
     private PdfDictionary? ResolveAcroForm() => ResolveCatalogDictionary("AcroForm");
+
+    /// <summary>
+    /// Gets a value indicating whether the document carries a digital signature:
+    /// an AcroForm field whose value is a signature dictionary (a
+    /// <c>/ByteRange</c>), or a catalog permissions dictionary (<c>/Perms</c>,
+    /// a usage-rights or DocMDP signature). Redacting, linearizing or fully
+    /// re-saving such a document renumbers its objects and invalidates the
+    /// signature, so those operations fail closed unless the caller opts in
+    /// (3.37.0, D-528).
+    /// </summary>
+    public bool IsSigned => HasSignature();
+
+    // 3.37.0 (D-421, IO-04; /Perms added in D-528; D-530 made it fail-closed and
+    // page-annotation-aware): true when the document carries a digital signature,
+    // detected at the dictionary level so Documents need not depend on the
+    // Signatures assembly. A signature is any of:
+    //   * a catalog /Perms permissions dictionary (usage-rights / DocMDP);
+    //   * an AcroForm field (at any depth) whose /V is a dictionary with a
+    //     /ByteRange — walked with no depth cut-off that answers "not signed";
+    //   * a signature widget reachable only from a page's /Annots (a field not
+    //     listed in /AcroForm /Fields, which happens after broken incremental
+    //     updates).
+    // The field walk is fail-closed: a structure it cannot read to the end (a
+    // dangling reference where a field or /Kids array must be, or a cycle) counts
+    // as signed, because it could be hiding a signature.
+    private bool HasSignature()
+    {
+        PdfDictionary? catalog = _reader.Catalog;
+        if (catalog is not null
+            && catalog.TryGetValue(PdfName.Intern("Perms"), out PdfPrimitive? permsValue)
+            && Objects.Resolve(permsValue) is PdfDictionary perms && perms.Count > 0)
+        {
+            return true;
+        }
+
+        PdfDictionary? acroForm = ResolveAcroForm();
+        if (acroForm is not null
+            && acroForm.TryGetValue(PdfName.Intern("Fields"), out PdfPrimitive? fieldsPrim))
+        {
+            PdfArray? fields = Objects.ResolveAs<PdfArray>(fieldsPrim);
+            if (fields is null)
+            {
+                // /Fields present but not a readable array — fail closed.
+                return true;
+            }
+
+            if (FieldsContainSignature(fields))
+            {
+                return true;
+            }
+        }
+
+        return AnnotationsContainSignature();
+    }
+
+    // Iterative walk of the AcroForm field tree with no depth cap that answers
+    // "not signed". A reference where a field dictionary or a /Kids array must be
+    // but does not resolve, or a revisited node (a cycle), counts as signed.
+    private bool FieldsContainSignature(PdfArray roots)
+    {
+        Stack<PdfPrimitive> work = new Stack<PdfPrimitive>();
+        HashSet<PdfDictionary> visited = new HashSet<PdfDictionary>(ReferenceEqualityComparer.Instance);
+        for (int i = 0; i < roots.Count; i++)
+        {
+            work.Push(roots[i]);
+        }
+
+        while (work.Count > 0)
+        {
+            PdfPrimitive entry = work.Pop();
+            bool wasReference = entry is PdfReference;
+            if (Objects.Resolve(entry) is not PdfDictionary field)
+            {
+                // A reference that does not resolve to a dictionary is an
+                // unreadable field — fail closed. A direct null/non-dict entry
+                // (not a reference) is just an empty slot.
+                if (wasReference)
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (!visited.Add(field))
+            {
+                // A cycle in the field tree — unreadable structure, fail closed.
+                return true;
+            }
+
+            if (field.TryGetValue(PdfName.Intern("V"), out PdfPrimitive? valuePrim)
+                && Objects.Resolve(valuePrim) is PdfDictionary signature
+                && signature.ContainsKey(PdfName.Intern("ByteRange")))
+            {
+                return true;
+            }
+
+            if (field.TryGetValue(PdfName.Intern("Kids"), out PdfPrimitive? kidsPrim))
+            {
+                if (Objects.ResolveAs<PdfArray>(kidsPrim) is not PdfArray kids)
+                {
+                    // /Kids present but not a readable array — fail closed.
+                    return true;
+                }
+
+                for (int i = 0; i < kids.Count; i++)
+                {
+                    work.Push(kids[i]);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // A signature widget reachable from a page's /Annots but not from
+    // /AcroForm /Fields: an annotation whose /V resolves to a dictionary with a
+    // /ByteRange. Detection only (no fail-closed here — a text-field widget's /V
+    // is a string, not a /ByteRange dictionary, so there is no false positive).
+    private bool AnnotationsContainSignature()
+    {
+        PdfPageCollection pages = Pages;
+        for (int p = 0; p < pages.Count; p++)
+        {
+            if (!pages[p].Dictionary.TryGetValue(PdfName.Intern("Annots"), out PdfPrimitive? annotsPrim)
+                || Objects.ResolveAs<PdfArray>(annotsPrim) is not PdfArray annots)
+            {
+                continue;
+            }
+
+            for (int i = 0; i < annots.Count; i++)
+            {
+                if (Objects.Resolve(annots[i]) is PdfDictionary annot
+                    && annot.TryGetValue(PdfName.Intern("V"), out PdfPrimitive? valuePrim)
+                    && Objects.Resolve(valuePrim) is PdfDictionary signature
+                    && signature.ContainsKey(PdfName.Intern("ByteRange")))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
 
     private bool CatalogFlagIsTrue(string key)
     {
@@ -953,11 +1181,62 @@ public sealed class PdfDocument : IDisposable
     /// </summary>
     /// <param name="output">The stream the document is written to.</param>
     /// <param name="encryption">The encryption options, or null for no encryption.</param>
-    public void Save(Stream output, EncryptionOptions? encryption = null)
+    /// <param name="keepEncryption">
+    /// When <see langword="true"/> and the document was opened from an encrypted
+    /// file, the saved copy keeps the source encryption (same passwords and
+    /// permissions) instead of being written in the clear (3.37.0, D-421). Ignored
+    /// when <paramref name="encryption"/> is given (that encryption is applied
+    /// instead) or when the document is not encrypted. A legacy RC4 key length
+    /// that is not a standard 128-bit key is refused rather than re-written.
+    /// </param>
+    /// <param name="allowSignedOverwrite">
+    /// When <see langword="false"/> (the default) and the document carries a
+    /// digital signature, the save is refused with
+    /// <see cref="SignedDocumentModificationException"/>, because a full rewrite
+    /// invalidates the signature (3.37.0, D-421, IO-04). Set <see langword="true"/>
+    /// to overwrite a signed document deliberately (for example to produce a
+    /// revision whose signature no longer verifies — the signature dictionary is
+    /// still written, over a byte range the rewrite has changed).
+    /// </param>
+    /// <exception cref="PdfEncryptionException">
+    /// Thrown when <paramref name="keepEncryption"/> is set but the source
+    /// encryption cannot be captured, or uses a non-standard legacy RC4 key.
+    /// </exception>
+    /// <exception cref="SignedDocumentModificationException">
+    /// Thrown when the document is signed and <paramref name="allowSignedOverwrite"/>
+    /// is <see langword="false"/>.
+    /// </exception>
+    public void Save(Stream output, EncryptionOptions? encryption = null, bool keepEncryption = false, bool allowSignedOverwrite = false)
     {
+        // D-421 (3.37.0, IO-04): a full save rewrites the file, which breaks the
+        // byte range any existing signature covers, so a signed document is
+        // refused unless the caller opts in; D-528/D-530: when the caller opts in,
+        // the voided signature is reported through OnWarning. Both are now done by
+        // PdfWriteGuard, so every write path shares one fail-closed detector.
         PdfWriteGuard.Run(this, "saved", () =>
         {
             ArgumentNullException.ThrowIfNull(output);
+
+            // D-421 (3.37.0): keep the source encryption when asked, unless the
+            // caller supplied its own. The lock carries both passwords; a weak
+            // legacy RC4 key length is refused rather than re-written, and
+            // encryption that cannot be captured is refused rather than silently
+            // emitted in the clear.
+            SourceEncryptionLock? preserve = null;
+            if (keepEncryption && encryption is null && Encryption is not null)
+            {
+                preserve = CaptureEncryptionLock()
+                    ?? throw new PdfEncryptionException(
+                        "The document's encryption cannot be preserved on a save.");
+                if ((preserve.Algorithm == EncryptionAlgorithm.Rc4_40
+                        || preserve.Algorithm == EncryptionAlgorithm.Rc4_128)
+                    && preserve.KeyBits != 128)
+                {
+                    throw new PdfEncryptionException(
+                        "Refusing to preserve a legacy RC4 key length that is not a standard 128-bit key; "
+                        + "re-save with AES instead.");
+                }
+            }
 
             PdfDictionary trailer = new PdfDictionary();
             Trailer.TryGetValue(PdfName.Root, out PdfPrimitive? root);
@@ -983,8 +1262,8 @@ public sealed class PdfDocument : IDisposable
             CollectReachable(root, objects, visited);
             CollectReachable(info, objects, visited);
 
-            PdfWriter.Write(output, objects, trailer, encryption);
-        });
+            PdfWriter.Write(output, objects, trailer, encryption, preserveEncryption: preserve);
+        }, allowSignatureInvalidation: allowSignedOverwrite);
     }
 
     // Every object reachable from a value, in depth-first order, never

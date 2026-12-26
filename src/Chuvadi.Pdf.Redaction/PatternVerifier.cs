@@ -226,11 +226,73 @@ internal static class PatternVerifier
             return;
         }
 
-        if (Matches(decoded, rules, out string? found))
+        // 3.37.0 (D-434, Tier 0 / RED-19): XMP metadata may hold the secret as
+        // XML numeric character references (e.g. &#49; for "1"), which a raw
+        // text match misses. For a Metadata stream, also match the
+        // entity-decoded form.
+        string toMatch = decoded;
+        if (type == "Metadata")
+        {
+            string expanded = DecodeXmlNumericEntities(decoded);
+            if (!string.Equals(expanded, decoded, StringComparison.Ordinal) && Matches(expanded, rules, out string? viaEntities))
+            {
+                survivors.Add(new RedactionSurvivor(-1, RedactionSurvivorKind.DocumentText, default, viaEntities));
+                return;
+            }
+        }
+
+        if (Matches(toMatch, rules, out string? found))
         {
             survivors.Add(new RedactionSurvivor(
                 -1, attachment ? RedactionSurvivorKind.Attachment : RedactionSurvivorKind.DocumentText, default, found));
         }
+    }
+
+    // Expands XML decimal (&#49;) and hexadecimal (&#x31;) numeric character
+    // references so a pattern matches a secret written in that form (RED-19).
+    // Other entities and malformed references are left as-is.
+    private static string DecodeXmlNumericEntities(string text)
+    {
+        if (text.IndexOf("&#", StringComparison.Ordinal) < 0)
+        {
+            return text;
+        }
+
+        StringBuilder sb = new StringBuilder(text.Length);
+        int i = 0;
+        while (i < text.Length)
+        {
+            if (text[i] == '&' && i + 2 < text.Length && text[i + 1] == '#')
+            {
+                int j = i + 2;
+                bool hex = j < text.Length && (text[j] == 'x' || text[j] == 'X');
+                int start = hex ? j + 1 : j;
+                int k = start;
+                while (k < text.Length && text[k] != ';')
+                {
+                    k++;
+                }
+
+                string digits = text.Substring(start, k - start);
+                if (k < text.Length && digits.Length > 0
+                    && int.TryParse(
+                        digits,
+                        hex ? System.Globalization.NumberStyles.HexNumber : System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        out int code)
+                    && code is > 0 and <= 0x10FFFF)
+                {
+                    sb.Append(char.ConvertFromUtf32(code));
+                    i = k + 1;
+                    continue;
+                }
+            }
+
+            sb.Append(text[i]);
+            i++;
+        }
+
+        return sb.ToString();
     }
 
     private static IEnumerable<string> ReplacementTexts(byte[] content)

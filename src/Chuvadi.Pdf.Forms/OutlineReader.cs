@@ -92,6 +92,7 @@ public static class OutlineReader
         // unchanged.
         Stack<SiblingFrame> stack = new Stack<SiblingFrame>();
         stack.Push(new SiblingFrame(startPrim, result, depth));
+        bool truncationWarned = false;
 
         while (stack.Count > 0)
         {
@@ -153,6 +154,21 @@ public static class OutlineReader
                 frame.PendingChildren = new List<OutlineItem>();
                 stack.Push(new SiblingFrame(firstChild, frame.PendingChildren, frame.Depth + 1));
                 continue;
+            }
+
+            // 3.37.0 (backlog #77): at the depth bound, a bookmark that still has
+            // children has them dropped — warn once rather than silently.
+            if (!truncationWarned
+                && frame.Depth >= MaxDepth
+                && dict.ContainsKey(PdfName.Intern("First"))
+                && document.Objects.OnWarning is System.Action<PdfWarning> warn)
+            {
+                truncationWarned = true;
+                warn(new PdfWarning(
+                    PdfWarningKind.OutlineDepthTruncated,
+                    null,
+                    "outline",
+                    "Bookmarks nested deeper than " + MaxDepth + " levels are not read; the deeper items are left out."));
             }
 
             frame.Result.Add(new OutlineItem(title, destination?.PageIndex ?? -1, new List<OutlineItem>())

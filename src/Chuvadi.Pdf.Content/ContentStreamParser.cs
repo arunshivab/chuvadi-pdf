@@ -98,7 +98,12 @@ public sealed class ContentStreamParser
 
     // Maximum form-XObject nesting depth, guarding against pathological or
     // cyclic /Do reference chains.
-    private const int MaxFormDepth = 12;
+    // Aligned with the renderers and redaction (H-9, D-490): all form-nesting
+    // limits are 32, so text extraction reaches as deep as the page renders.
+    private const int MaxFormDepth = 32;
+
+    // H-9 (D-495): emit the "form nested too deep" warning at most once per parse.
+    private bool _deepFormWarned;
 
     private List<TextFragment> ParseStreams(
         byte[] streams,
@@ -111,6 +116,8 @@ public sealed class ContentStreamParser
         Stack<GraphicsState> stateStack = new Stack<GraphicsState>();
         GraphicsState state = new GraphicsState { CurrentTransformationMatrix = initialCtm };
         bool inTextObject = false;
+        bool gsDepthWarned = false;
+        int gsOverflow = 0;
 
         List<PdfPrimitive> operands = new List<PdfPrimitive>();
 
@@ -317,14 +324,50 @@ public sealed class ContentStreamParser
                     // ── Graphics state ────────────────────────────────────
 
                     case "q":
-                        stateStack.Push(state.Clone());
+                        // 3.37.0 (D-434, Tier 0 / IO-03): bound the save stack so a
+                        // run of unbalanced "q"s cannot grow it without limit.
+                        // A2 (D-815): past the depth limit, warn once and keep
+                        // extracting — matching the raster/SVG render path — instead
+                        // of throwing (3.36.0 extracted the text with no warning).
+                        // F-1 (D-830): past the limit, DO NOT copy the state — count
+                        // the extra save instead, so a run of millions of unbalanced
+                        // "q"s stays bounded in memory (d541 kept cloning and took
+                        // 2.5 GB on a 10-million-"q" file). The matching "Q" takes
+                        // from the overflow count first. State changed inside nesting
+                        // past the limit is not restored by its "Q", but no real
+                        // producer nests that deep.
+                        if (PdfWorkScope.IsGraphicsStateDepthExceeded(stateStack.Count + 1))
+                        {
+                            if (!gsDepthWarned)
+                            {
+                                gsDepthWarned = true;
+                                PdfWorkScope.ReportWarning(new PdfWarning(
+                                    PdfWarningKind.GraphicsStateDepthExceeded,
+                                    null,
+                                    "content",
+                                    "the graphics-state nesting (q without a matching Q) exceeds the limit; "
+                                    + "the text is extracted anyway, with deeper nesting kept."));
+                            }
+
+                            gsOverflow++;
+                        }
+                        else
+                        {
+                            stateStack.Push(state.Clone());
+                        }
+
                         break;
 
                     case "Q":
-                        if (stateStack.Count > 0)
+                        if (gsOverflow > 0)
+                        {
+                            gsOverflow--;
+                        }
+                        else if (stateStack.Count > 0)
                         {
                             state = stateStack.Pop();
                         }
+
                         break;
 
                     case "cm":
@@ -485,6 +528,20 @@ public sealed class ContentStreamParser
                             AppendFormText(
                                 GetString(operands, 0), resources, visited, depth, fragments, state.CurrentTransformationMatrix);
                         }
+                        else if (operands.Count >= 1 && depth >= MaxFormDepth && hiddenDepth == 0 && !_deepFormWarned)
+                        {
+                            // H-9 (D-495): text nested past the form-depth limit is
+                            // not extracted; warn rather than drop it silently (the
+                            // raster and display-list sinks already warn).
+                            _deepFormWarned = true;
+                            PdfWorkScope.ReportWarning(new PdfWarning(
+                                PdfWarningKind.ContentOperatorSkipped,
+                                null,
+                                "form XObject",
+                                "a form XObject nested deeper than " + MaxFormDepth.ToString(CultureInfo.InvariantCulture)
+                                + " levels is not read; its text is not extracted."));
+                        }
+
                         break;
 
                     default:

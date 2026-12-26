@@ -152,13 +152,20 @@ public sealed class RedactionVerifierTests
     }
 
     [Fact]
-    public void Verify_IgnoresInvisibleText_AndTextBesideTheBox()
+    public void Verify_ReportsInvisibleText_AndIgnoresTextBesideTheBox_RED09()
     {
-        // Render mode 3 is invisible; the second run sits left of the box.
+        // 3.37.0 (D-434, Tier 0 / RED-09): render mode 3 is invisible, but its
+        // bytes are still extractable, so invisible text inside the box is a
+        // redaction leak the verifier must report (consistent with the
+        // hidden-layer case). The second run sits left of the box and is not
+        // reported.
         using PdfDocument doc = Open(TextPage(
             "BT 3 Tr /F1 12 Tf 300 300 Td (HIDDEN) Tj ET BT /F1 12 Tf 200 300 Td (AB) Tj ET"));
 
-        RedactionVerifier.Verify(doc, new[] { new RedactionRect(0, Box) }).IsClean.Should().BeTrue();
+        RedactionVerification result = RedactionVerifier.Verify(doc, new[] { new RedactionRect(0, Box) });
+
+        result.IsClean.Should().BeFalse("invisible text inside the box is still extractable");
+        result.SurvivingText.Should().Be("HIDDEN", "only the in-box invisible text is reported, not the run beside the box");
     }
 
     [Fact]

@@ -90,6 +90,15 @@ public sealed class SvgExportOptions
     public Chuvadi.Pdf.Documents.AnnotationMode AnnotationMode { get; init; } = Chuvadi.Pdf.Documents.AnnotationMode.View;
 
     /// <summary>
+    /// Whether the page's content streams are joined viewer-style — without the
+    /// PDF §7.8.2 whitespace separator — so a string literal mistakenly split
+    /// across two streams joins without a gap, matching Poppler. Default: false
+    /// (spec-correct; the separator is inserted and the stream bytes are never
+    /// altered) (3.37.0, backlog #73).
+    /// </summary>
+    public bool ViewerStyleStreamJoin { get; init; }
+
+    /// <summary>
     /// Opaque colour for the page sheet, emitted as a full-page background
     /// rectangle behind all content. Defaults to <see cref="ColorF.White"/>,
     /// matching the rasteriser's default white paper. Set to <see langword="null"/>

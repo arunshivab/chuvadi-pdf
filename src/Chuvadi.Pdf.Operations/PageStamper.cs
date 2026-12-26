@@ -9,6 +9,7 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.IO;
 using Chuvadi.Pdf.Objects;
@@ -35,6 +36,25 @@ public enum StampPlacement
 /// </summary>
 public static class PageStamper
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Place(Stream output, PdfDocument target, int targetPageIndex, PdfDocument source, int sourcePageIndex, Transform transform, StampPlacement placement) => Place(output, target, targetPageIndex, source, sourcePageIndex, transform, placement, null, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Place(Stream output, PdfDocument target, IReadOnlyList<int> targetPageIndices, PdfDocument source, int sourcePageIndex, Transform transform, StampPlacement placement) => Place(output, target, targetPageIndices, source, sourcePageIndex, transform, placement, null, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void PlaceMany(Stream output, PdfDocument target, IReadOnlyList<StampRequest> stamps) => PlaceMany(output, target, stamps, null, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void PlaceOnAll(Stream output, PdfDocument target, PdfDocument source, int sourcePageIndex, Transform transform, StampPlacement placement) => PlaceOnAll(output, target, source, sourcePageIndex, transform, placement, null, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void RemoveStamp(Stream output, PdfDocument target, int targetPageIndex, string stampName) => RemoveStamp(output, target, targetPageIndex, stampName, null, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void ReplaceStamp(Stream output, PdfDocument target, int targetPageIndex, string stampName, PdfDocument source, int sourcePageIndex, Transform transform, StampPlacement placement) => ReplaceStamp(output, target, targetPageIndex, stampName, source, sourcePageIndex, transform, placement, null, false);
+
     /// <summary>Stamps a source page onto a single target page.</summary>
     public static void Place(
         Stream output,
@@ -43,11 +63,13 @@ public static class PageStamper
         PdfDocument source,
         int sourcePageIndex,
         Transform transform,
-        StampPlacement placement = StampPlacement.Overlay)
+        StampPlacement placement = StampPlacement.Overlay,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
-        PdfWriteGuard.Run(new[] { target, source }, "stamped", () =>
+        GuardStamp(target, new[] { source }, allowSignatureInvalidation, () =>
         {
-            Place(output, target, new[] { targetPageIndex }, source, sourcePageIndex, transform, placement);
+            PlaceCore(output, target, new[] { targetPageIndex }, source, sourcePageIndex, transform, placement, preserveEncryption);
         });
     }
 
@@ -58,9 +80,11 @@ public static class PageStamper
         PdfDocument source,
         int sourcePageIndex,
         Transform transform,
-        StampPlacement placement = StampPlacement.Overlay)
+        StampPlacement placement = StampPlacement.Overlay,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
-        PdfWriteGuard.Run(new[] { target, source }, "stamped", () =>
+        GuardStamp(target, new[] { source }, allowSignatureInvalidation, () =>
         {
             ArgumentNullException.ThrowIfNull(target);
 
@@ -71,7 +95,7 @@ public static class PageStamper
                 all.Add(i);
             }
 
-            Place(output, target, all, source, sourcePageIndex, transform, placement);
+            PlaceCore(output, target, all, source, sourcePageIndex, transform, placement, preserveEncryption);
         });
     }
 
@@ -86,9 +110,11 @@ public static class PageStamper
         Stream output,
         PdfDocument target,
         int targetPageIndex,
-        string stampName)
+        string stampName,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
-        PdfWriteGuard.Run(target, "stamped", () =>
+        GuardStamp(target, Array.Empty<PdfDocument>(), allowSignatureInvalidation, () =>
         {
             ArgumentNullException.ThrowIfNull(output);
             ArgumentNullException.ThrowIfNull(target);
@@ -96,7 +122,7 @@ public static class PageStamper
 
             StampDocument document = new StampDocument(target);
             document.AddRemoval(targetPageIndex, stampName);
-            document.Write(output);
+            document.Write(output, preserveEncryption);
         });
     }
 
@@ -113,9 +139,11 @@ public static class PageStamper
         PdfDocument source,
         int sourcePageIndex,
         Transform transform,
-        StampPlacement placement = StampPlacement.Overlay)
+        StampPlacement placement = StampPlacement.Overlay,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
-        PdfWriteGuard.Run(new[] { target, source }, "stamped", () =>
+        GuardStamp(target, new[] { source }, allowSignatureInvalidation, () =>
         {
             ArgumentNullException.ThrowIfNull(output);
             ArgumentNullException.ThrowIfNull(target);
@@ -125,7 +153,7 @@ public static class PageStamper
             StampDocument document = new StampDocument(target);
             document.AddRemoval(targetPageIndex, stampName);
             document.AddStamp(targetPageIndex, source, sourcePageIndex, transform, placement);
-            document.Write(output);
+            document.Write(output, preserveEncryption);
         });
     }
 
@@ -137,24 +165,43 @@ public static class PageStamper
         PdfDocument source,
         int sourcePageIndex,
         Transform transform,
-        StampPlacement placement = StampPlacement.Overlay)
+        StampPlacement placement = StampPlacement.Overlay,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
-        PdfWriteGuard.Run(new[] { target, source }, "stamped", () =>
+        GuardStamp(target, new[] { source }, allowSignatureInvalidation, () =>
+            PlaceCore(output, target, targetPageIndices, source, sourcePageIndex, transform, placement, preserveEncryption));
+    }
+
+    // Does the actual stamp-and-write for the page-list, single-page and
+    // place-on-all overloads, with no signature guard of its own: the public
+    // overload wraps this in exactly one GuardStamp so the opt-in flag and the
+    // signed-target refusal are applied once (D-632, F-1 — the single-page and
+    // place-on-all overloads previously re-entered the guarded page-list overload
+    // without forwarding the flag, so the opt-in could not be used on them).
+    private static void PlaceCore(
+        Stream output,
+        PdfDocument target,
+        IReadOnlyList<int> targetPageIndices,
+        PdfDocument source,
+        int sourcePageIndex,
+        Transform transform,
+        StampPlacement placement,
+        SourceEncryptionLock? preserveEncryption)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(targetPageIndices);
+
+        StampDocument document = new StampDocument(target);
+
+        foreach (int pageIndex in targetPageIndices)
         {
-            ArgumentNullException.ThrowIfNull(output);
-            ArgumentNullException.ThrowIfNull(target);
-            ArgumentNullException.ThrowIfNull(source);
-            ArgumentNullException.ThrowIfNull(targetPageIndices);
+            document.AddStamp(pageIndex, source, sourcePageIndex, transform, placement);
+        }
 
-            StampDocument document = new StampDocument(target);
-
-            foreach (int pageIndex in targetPageIndices)
-            {
-                document.AddStamp(pageIndex, source, sourcePageIndex, transform, placement);
-            }
-
-            document.Write(output);
-        });
+        document.Write(output, preserveEncryption);
     }
 
     /// <summary>
@@ -169,6 +216,11 @@ public static class PageStamper
     /// <param name="output">The stream to write the stamped PDF to.</param>
     /// <param name="target">The document to stamp.</param>
     /// <param name="stamps">The stamps to place.</param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// </param>
     /// <exception cref="ArgumentNullException">
     /// Thrown when an argument or any stamp's source is null.
     /// </exception>
@@ -177,9 +229,10 @@ public static class PageStamper
     /// source page index is outside the source document, or its opacity is
     /// outside [0, 1].
     /// </exception>
-    public static void PlaceMany(Stream output, PdfDocument target, IReadOnlyList<StampRequest> stamps)
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the <em>target</em> carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530). A signed stamp <em>source</em> is read only and does not refuse the write; a <c>StampSourceSignatureNotCarried</c> warning notes that its signed appearance is not carried into the output (3.37.0, D-632, N-1).</param>
+    public static void PlaceMany(Stream output, PdfDocument target, IReadOnlyList<StampRequest> stamps, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false)
     {
-        PdfWriteGuard.Run(StampDocuments(target, stamps), "stamped", () =>
+        GuardStamp(target, CollectStampSources(stamps), allowSignatureInvalidation, () =>
         {
             ArgumentNullException.ThrowIfNull(output);
             ArgumentNullException.ThrowIfNull(target);
@@ -222,8 +275,84 @@ public static class PageStamper
                     request.Opacity);
             }
 
-            document.Write(output);
+            document.Write(output, preserveEncryption);
         });
+    }
+
+    // ── Signature guard for stamping (D-632, F-1 + N-1) ─────────────────────
+    //
+    // Every public stamp overload routes through GuardStamp exactly once, so the
+    // opt-in flag and the signed-TARGET refusal are applied a single time (F-1).
+    //
+    // N-1: a stamp SOURCE is only read — its page is imported as a form XObject
+    // and its bytes are never rewritten — so a signed source does not have its
+    // own signature invalidated by stamping. It is therefore allowed by default,
+    // with a StampSourceSignatureNotCarried warning noting that the signed
+    // appearance is not carried into the output as a valid signature. Only the
+    // TARGET (which is rewritten) is guarded for invalidation. Flip
+    // RefuseSignedStampSource to true to refuse a signed source as well, matching
+    // the merge-join rule.
+    private static readonly bool RefuseSignedStampSource = false;
+
+    private static void GuardStamp(
+        PdfDocument target,
+        IReadOnlyList<PdfDocument> sources,
+        bool allowSignatureInvalidation,
+        Action work)
+    {
+        if (RefuseSignedStampSource)
+        {
+            List<PdfDocument> guarded = new List<PdfDocument>(sources.Count + 1) { target };
+            guarded.AddRange(sources);
+            PdfWriteGuard.Run(guarded, "stamped", work, allowSignatureInvalidation: allowSignatureInvalidation);
+            return;
+        }
+
+        PdfWriteGuard.Run(target, "stamped", () =>
+        {
+            WarnSignedSources(target, sources);
+            work();
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
+    }
+
+    private static void WarnSignedSources(PdfDocument target, IReadOnlyList<PdfDocument> sources)
+    {
+        Action<PdfWarning>? sink = target?.OnWarning;
+        if (sink is null)
+        {
+            return;
+        }
+
+        HashSet<PdfDocument> warned = new HashSet<PdfDocument>(ReferenceEqualityComparer.Instance);
+        foreach (PdfDocument source in sources)
+        {
+            if (source is not null && source.IsSigned && warned.Add(source))
+            {
+                sink(new PdfWarning(
+                    PdfWarningKind.StampSourceSignatureNotCarried, null, "stamped",
+                    "A stamp source document carried a digital signature; the source is read only, so its own "
+                    + "signature is untouched, but the signed appearance is not carried into the stamped output as a valid signature."));
+            }
+        }
+    }
+
+    private static IReadOnlyList<PdfDocument> CollectStampSources(IReadOnlyList<StampRequest>? stamps)
+    {
+        if (stamps is null)
+        {
+            return Array.Empty<PdfDocument>();
+        }
+
+        List<PdfDocument> list = new List<PdfDocument>(stamps.Count);
+        foreach (StampRequest request in stamps)
+        {
+            if (request?.Source is PdfDocument source)
+            {
+                list.Add(source);
+            }
+        }
+
+        return list;
     }
 
     /// <summary>
@@ -378,7 +507,7 @@ public static class PageStamper
             return formId;
         }
 
-        internal void Write(Stream output)
+        internal void Write(Stream output, SourceEncryptionLock? preserveEncryption = null)
         {
             List<PdfIndirectObject> allObjects = new List<PdfIndirectObject>();
             HashSet<int> modifiedPageNumbers = new HashSet<int>();
@@ -422,7 +551,7 @@ public static class PageStamper
 
             allObjects.AddRange(_extraObjects);
 
-            PdfWriter.Write(output, allObjects, BuildTrailer());
+            PdfWriter.Write(output, allObjects, BuildTrailer(), null, preserveEncryption: preserveEncryption);
         }
 
         private PdfDictionary BuildModifiedPage(
@@ -756,10 +885,13 @@ public static class PageStamper
             return trailer;
         }
 
-        private static PdfDictionary GetOrCreateSubdict(PdfDictionary parent, string key)
+        // 3.37.0: resolve an indirect resource sub-dictionary (e.g. /XObject
+        // 1 0 R) before copying, so the page's existing entries are preserved
+        // and the stamp's entries are merged in rather than replacing them.
+        private PdfDictionary GetOrCreateSubdict(PdfDictionary parent, string key)
         {
             if (parent.TryGetValue(PdfName.Intern(key), out PdfPrimitive? existing)
-                && existing is PdfDictionary dict)
+                && _target.Objects.Resolve(existing) is PdfDictionary dict)
             {
                 return ObjectImporter.CopyDictionary(dict);
             }
@@ -795,20 +927,5 @@ public static class PageStamper
         internal StampPlacement Placement { get; }
 
         internal double Opacity { get; }
-    }
-
-    // The target and every stamp source, for PdfWriteGuard.
-    private static IEnumerable<PdfDocument> StampDocuments(PdfDocument target, IReadOnlyList<StampRequest>? stamps)
-    {
-        yield return target;
-        if (stamps is null)
-        {
-            yield break;
-        }
-
-        foreach (StampRequest stamp in stamps)
-        {
-            yield return stamp.Source;
-        }
     }
 }

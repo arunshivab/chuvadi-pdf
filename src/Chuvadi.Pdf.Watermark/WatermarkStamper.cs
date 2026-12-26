@@ -14,6 +14,7 @@ using System.IO;
 using System.Text;
 using Chuvadi.Pdf.Authoring;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.Images;
 using Chuvadi.Pdf.IO;
@@ -41,6 +42,13 @@ namespace Chuvadi.Pdf.Watermark;
 /// </remarks>
 public static class WatermarkStamper
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void ApplyImage(Stream output, PdfDocument document, ImageFrame frame, ImageWatermarkOptions options) => ApplyImage(output, document, frame, options, null, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void ApplyText(Stream output, PdfDocument document, TextWatermarkOptions options) => ApplyText(output, document, options, null, false);
+
     // ── Public API ────────────────────────────────────────────────────────
 
     /// <summary>
@@ -50,6 +58,11 @@ public static class WatermarkStamper
     /// <param name="output">The stream to write the watermarked PDF to.</param>
     /// <param name="document">The source document.</param>
     /// <param name="options">Watermark configuration.</param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// </param>
     /// <remarks>
     /// (Since 3.36.0, D-412) The text is shaped and subset-embedded through the
     /// shared mark-text composer. When <see cref="TextWatermarkOptions.FontData"/>
@@ -57,10 +70,13 @@ public static class WatermarkStamper
     /// otherwise the LiPi Sans face for each script is used, with a Noto Emoji
     /// fallback. The watermark is always embedded.
     /// </remarks>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
     public static void ApplyText(
         Stream output,
         PdfDocument document,
-        TextWatermarkOptions options)
+        TextWatermarkOptions options,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "watermarked", () =>
         {
@@ -114,8 +130,8 @@ public static class WatermarkStamper
                 doc.AppendContentStream(i, wmStream, options.Opacity, "WMTextGS", composed.FontResources);
             }
 
-            doc.Write(output);
-        });
+            doc.Write(output, preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     /// <summary>
@@ -126,11 +142,19 @@ public static class WatermarkStamper
     /// <param name="document">The source document.</param>
     /// <param name="frame">The image to use as the watermark.</param>
     /// <param name="options">Watermark configuration.</param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// </param>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
     public static void ApplyImage(
         Stream output,
         PdfDocument document,
         ImageFrame frame,
-        ImageWatermarkOptions options)
+        ImageWatermarkOptions options,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "watermarked", () =>
         {
@@ -176,8 +200,8 @@ public static class WatermarkStamper
                 doc.AppendImageStream(i, wmStream, image, options.Opacity);
             }
 
-            doc.Write(output);
-        });
+            doc.Write(output, preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // ── Text stream builder ───────────────────────────────────────────────
@@ -451,7 +475,7 @@ internal sealed class WatermarkDocument
             streamId, opacity, "WMImageGS", imageId, "WMImage", null));
     }
 
-    internal void Write(System.IO.Stream output)
+    internal void Write(System.IO.Stream output, SourceEncryptionLock? preserveEncryption)
     {
         // Collect all objects: original + modified pages + extras
         List<PdfIndirectObject> allObjects = new List<PdfIndirectObject>();
@@ -491,7 +515,7 @@ internal sealed class WatermarkDocument
 
         // Build trailer from source
         PdfDictionary trailer = BuildTrailer();
-        PdfWriter.Write(output, allObjects, trailer);
+        PdfWriter.Write(output, allObjects, trailer, null, preserveEncryption: preserveEncryption);
     }
 
     private PdfDictionary BuildModifiedPage(

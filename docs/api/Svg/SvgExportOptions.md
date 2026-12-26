@@ -58,6 +58,14 @@ Chuvadi.Pdf.Documents.AnnotationMode AnnotationMode
 
 Which annotations are drawn (3.31): View (the default), Print, FormFieldsOnly or None. Used by `SvgRenderer`.
 
+### `ViewerStyleStreamJoin`
+
+```csharp
+bool ViewerStyleStreamJoin
+```
+
+Whether the page's content streams are joined viewer-style — without the PDF §7.8.2 whitespace separator — so a string literal mistakenly split across two streams joins without a gap, matching Poppler. Default: false (spec-correct; the separator is inserted and the stream bytes are never altered) (3.37.0, backlog #73).
+
 ### `Background`
 
 ```csharp

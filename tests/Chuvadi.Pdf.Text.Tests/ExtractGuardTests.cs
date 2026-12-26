@@ -76,6 +76,25 @@ public sealed class ExtractGuardTests
         new TextExtractor(doc.Objects).ExtractText(doc.Pages[0], CancellationToken.None).Should().Contain("HELLO");
     }
 
+    [Fact]
+    public void DeepGraphicsStateStack_WarnsAndContinues_A2()
+    {
+        // A2 (D-815): past the default MaxGraphicsStateDepth (256) the text path
+        // now warns once and keeps extracting — matching the raster/SVG render
+        // path — instead of throwing; 3.36.0 returned empty text, d540 threw.
+        // 2,000 "q" > 256; the text after them is still extracted, and
+        // MaxContentOperators (50M) and MaxMemoryBytes (2 GiB) still bound the walk.
+        using PdfDocument doc = Open(Repeat("q\n", 2_000) + "BT /F1 12 Tf 10 10 Td (HELLO) Tj ET");
+        List<PdfWarning> warnings = new List<PdfWarning>();
+        doc.Objects.OnWarning = w => warnings.Add(w);
+
+        string text = new TextExtractor(doc.Objects).ExtractText(doc.Pages[0]);
+
+        text.Should().Contain("HELLO", "the text after the deep nesting is still extracted");
+        warnings.Should().Contain(w => w.Kind == PdfWarningKind.GraphicsStateDepthExceeded,
+            "the over-deep nesting is warned, not fatal");
+    }
+
     private static string Repeat(string s, int n)
     {
         StringBuilder sb = new StringBuilder(s.Length * n);

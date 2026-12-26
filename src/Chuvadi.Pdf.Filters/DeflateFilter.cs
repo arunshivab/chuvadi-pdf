@@ -559,7 +559,13 @@ internal sealed class DeflateInflater
 
     internal byte[] Inflate()
     {
-        System.Collections.Generic.List<byte> output = new System.Collections.Generic.List<byte>(Math.Max(_length * 4, 256));
+        // 3.37.0 (D-530, fix A): inflate into a growable byte[] with a sliding
+        // index and block-copy back-references, instead of a List<byte> with a
+        // per-byte Add and a bounds-checked indexer. The decoded bytes are
+        // identical — only the container changes — but back-reference expansion
+        // (the dominant cost on highly compressible streams, e.g. 16-bit image
+        // data) copies in one Array.Copy rather than byte by byte.
+        InflateBuffer output = new InflateBuffer(Math.Max(_length * 4, 256));
         bool isFinalBlock;
 
         try
@@ -590,17 +596,126 @@ internal sealed class DeflateInflater
         catch (FilterException damaged)
         {
             // 3.33.0 (ticket 39): keep what decoded before the damage.
-            damaged.PartialOutput = [.. output];
+            damaged.PartialOutput = output.ToArray();
             throw;
         }
 
-        return [.. output];
+        return output.ToArray();
+    }
+
+    // D-632 (F-3): the overflow-safe capacity growth for the inflate buffer,
+    // factored out so it can be exercised directly without decoding gigabytes.
+    // Doubling is computed in long and never overflows; a request beyond
+    // Array.MaxLength throws (the stream cannot be decoded into a single array)
+    // rather than spinning. Internal for the Filters test assembly only.
+    // D-632 (E-1): on a memory-constrained machine the large (up to ~2 GiB) Array
+    // allocation that this capacity drives can itself fail with OutOfMemoryException
+    // before this ceiling is reached; that is prompt and catchable, and a cancelled
+    // work scope stops the decode in milliseconds. Decode untrusted streams without
+    // a size cap under a PdfLimits that bounds the decoded size.
+    internal static int ComputeGrownInflateCapacity(long currentLength, long required)
+    {
+        if (required > Array.MaxLength)
+        {
+            throw new FilterException(
+                "FlateDecode",
+                "The inflated output would exceed the maximum supported buffer size ("
+                + Array.MaxLength.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                + " bytes); decode under a PdfLimits that caps the decoded size, or split the input.");
+        }
+
+        long newCapacity = currentLength * 2;
+        if (newCapacity < required)
+        {
+            newCapacity = required;
+        }
+
+        if (newCapacity > Array.MaxLength)
+        {
+            newCapacity = Array.MaxLength;
+        }
+
+        return (int)newCapacity;
+    }
+
+    // Growable output buffer for inflate: a byte[] that doubles on demand, with
+    // a sliding count and a block-copy back-reference append. Byte-for-byte
+    // equivalent to the former List<byte>, but without the per-byte Add and
+    // bounds-checked indexer that dominated large, highly compressible streams.
+    private sealed class InflateBuffer
+    {
+        private byte[] _buf;
+        private int _count;
+
+        internal InflateBuffer(int capacity)
+        {
+            _buf = new byte[Math.Max(capacity, 256)];
+        }
+
+        internal int Count => _count;
+
+        internal byte this[int index] => _buf[index];
+
+        internal void Add(byte value)
+        {
+            if (_count == _buf.Length)
+            {
+                Grow((long)_count + 1);
+            }
+
+            _buf[_count++] = value;
+        }
+
+        // Copies a run of already-decoded bytes (an LZ77 back-reference).
+        // A non-overlapping run (length <= distance) copies in one block; an
+        // overlapping run copies forward byte by byte, as LZ77 requires.
+        internal void AppendBackReference(int copyFrom, int length)
+        {
+            if ((long)_count + length > _buf.Length)
+            {
+                Grow((long)_count + length);
+            }
+
+            if (length <= _count - copyFrom)
+            {
+                Array.Copy(_buf, copyFrom, _buf, _count, length);
+            }
+            else
+            {
+                for (int i = 0; i < length; i++)
+                {
+                    _buf[_count + i] = _buf[copyFrom + i];
+                }
+            }
+
+            _count += length;
+        }
+
+        internal byte[] ToArray()
+        {
+            byte[] result = new byte[_count];
+            Array.Copy(_buf, result, _count);
+            return result;
+        }
+
+        // D-632 (F-3): grow the buffer to hold at least <paramref name="required"/>
+        // bytes. The capacity is computed in long and clamped to Array.MaxLength, so
+        // it can never overflow int and spin forever (the former int doubling, once
+        // the capacity reached 2^30, overflowed to a negative value, then to 0, and
+        // looped without end on output past 1 GiB). Output that cannot fit in a
+        // single array throws FilterException rather than hanging; a PdfWorkScope
+        // with a decoded-size cap still fails fast long before this ceiling.
+        private void Grow(long required)
+        {
+            int newCapacity = ComputeGrownInflateCapacity(_buf.Length, required);
+            Array.Resize(ref _buf, newCapacity);
+        }
     }
 
     // ── Block type 00: stored ─────────────────────────────────────────────
     // RFC 1951 §3.2.4.
 
-    private void InflateStoredBlock(System.Collections.Generic.List<byte> output)
+    private void InflateStoredBlock(InflateBuffer output)
     {
         // Skip to next byte boundary.
         _bitsInBuf = 0;
@@ -647,7 +762,7 @@ internal sealed class DeflateInflater
     // RFC 1951 §3.2.5-3.2.7.
 
     private void InflateHuffmanBlock(
-        System.Collections.Generic.List<byte> output,
+        InflateBuffer output,
         HuffmanTree litTree,
         HuffmanTree distTree)
     {
@@ -704,16 +819,14 @@ internal sealed class DeflateInflater
                         $"Back-reference distance {distance} exceeds output length {output.Count}.");
                 }
 
-                // Copy byte-by-byte to handle overlapping back-references.
-                for (int i = 0; i < length; i++)
-                {
-                    output.Add(output[copyFrom + i]);
-                }
+                // Overlapping back-references copy byte by byte; non-overlapping
+                // ones copy in a single block (see InflateBuffer).
+                output.AppendBackReference(copyFrom, length);
             }
         }
     }
 
-    private void InflateDynamicBlock(System.Collections.Generic.List<byte> output)
+    private void InflateDynamicBlock(InflateBuffer output)
     {
         // RFC 1951 §3.2.7 — Dynamic Huffman codes.
         int hlit = ReadBits(5) + 257;   // Number of literal/length codes
@@ -1908,15 +2021,26 @@ internal sealed class DeflateDeflater
 /// </summary>
 internal sealed class HuffmanTree
 {
-    // Canonical Huffman codes are represented as a lookup table.
-    // For each possible code prefix, we store the symbol it maps to.
-    // We use a simple linear search for correctness in Phase 1.
-    private readonly (int Code, int Length, int Symbol)[] _entries;
+    // Canonical Huffman decoding (RFC 1951 §3.2.2). 3.37.0 (D-530, fix A): the
+    // codes are indexed by length instead of scanned. For each code length the
+    // codes are consecutive integers starting at _firstCode[len]; the symbols
+    // assigned to them sit consecutively in _symbols starting at _firstIndex[len],
+    // in the same canonical order the RFC assigns. Decoding reads bits exactly as
+    // before (one at a time, MSB-first), so the decoded bytes are identical, but a
+    // code is now resolved by one range check and one array index per length
+    // instead of a linear scan over every entry.
+    private readonly int[] _count;
+    private readonly int[] _firstCode;
+    private readonly int[] _firstIndex;
+    private readonly int[] _symbols;
     private readonly int _maxLength;
 
-    private HuffmanTree((int Code, int Length, int Symbol)[] entries, int maxLength)
+    private HuffmanTree(int[] count, int[] firstCode, int[] firstIndex, int[] symbols, int maxLength)
     {
-        _entries = entries;
+        _count = count;
+        _firstCode = firstCode;
+        _firstIndex = firstIndex;
+        _symbols = symbols;
         _maxLength = maxLength;
     }
 
@@ -1945,7 +2069,7 @@ internal sealed class HuffmanTree
 
         if (maxLength == 0)
         {
-            return new HuffmanTree([], 0);
+            return new HuffmanTree([], [], [], [], 0);
         }
 
         // Count codes of each length (RFC 1951 step 1).
@@ -1976,30 +2100,40 @@ internal sealed class HuffmanTree
         }
 
         // Find the first code for each length (RFC 1951 step 2).
-        int[] nextCode = new int[maxLength + 2];
+        int[] firstCode = new int[maxLength + 1];
         int code = 0;
 
         for (int bits = 1; bits <= maxLength; bits++)
         {
             code = (code + blCount[bits - 1]) << 1;
-            nextCode[bits] = code;
+            firstCode[bits] = code;
         }
 
-        // Assign codes to symbols (RFC 1951 step 3).
-        System.Collections.Generic.List<(int, int, int)> entries = new System.Collections.Generic.List<(int, int, int)>();
+        // Lay the symbols out in canonical order (by length, then symbol index),
+        // recording where each length's run begins. This is the same assignment
+        // the RFC's step 3 makes — code firstCode[len] goes to the first symbol of
+        // that length, the next code to the next symbol, and so on — but stored so
+        // a decoded code maps to its symbol by index.
+        int[] firstIndex = new int[maxLength + 1];
+        int running = 0;
+        for (int bits = 1; bits <= maxLength; bits++)
+        {
+            firstIndex[bits] = running;
+            running += blCount[bits];
+        }
 
+        int[] symbols = new int[running];
+        int[] offset = (int[])firstIndex.Clone();
         for (int symbol = 0; symbol < lengths.Length; symbol++)
         {
             int len = lengths[symbol];
-
             if (len > 0)
             {
-                entries.Add((nextCode[len], len, symbol));
-                nextCode[len]++;
+                symbols[offset[len]++] = symbol;
             }
         }
 
-        return new HuffmanTree([.. entries], maxLength);
+        return new HuffmanTree(blCount, firstCode, firstIndex, symbols, maxLength);
     }
 
     /// <summary>
@@ -2014,12 +2148,10 @@ internal sealed class HuffmanTree
         {
             code = (code << 1) | reader.ReadBits(1);
 
-            foreach ((int entryCode, int entryLen, int symbol) in _entries)
+            int index = code - _firstCode[len];
+            if (index >= 0 && index < _count[len])
             {
-                if (entryLen == len && entryCode == code)
-                {
-                    return symbol;
-                }
+                return _symbols[_firstIndex[len] + index];
             }
         }
 

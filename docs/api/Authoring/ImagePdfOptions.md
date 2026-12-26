@@ -76,6 +76,14 @@ bool ExpandTiffFrames
 
 Gets or initialises whether a multi-frame TIFF expands to one PDF page per frame. When false only the first frame converts. Default: true.
 
+### `ExpandGifFrames`
+
+```csharp
+bool ExpandGifFrames
+```
+
+Gets or initialises whether a multi-frame (animated) GIF expands to one PDF page per frame. When false (the default) only the first frame converts — dropping a GIF into a document yields a single page, matching the usual intent. Set true to render every frame as its own page. Default: false.
+
 ### `Title`
 
 ```csharp
@@ -91,6 +99,22 @@ string? Author
 ```
 
 Gets or initialises the document's /Author metadata.
+
+### `OnWarning`
+
+```csharp
+Action<string>? OnWarning
+```
+
+Gets or initialises a sink for non-fatal decode warnings (3.37.0 cp8, D-731). When set, every warning the image decoders raise — a later animation frame that could not be decoded, or truncated image data — is delivered here, and conversion keeps the frames it did decode. When `null` (the default) `ExpandGifFrames` refuses a GIF whose later frame is damaged with an `Chuvadi.Pdf.Images.ImageException` rather than silently writing a shorter document; set this to accept the good frames and be told what was dropped.
+
+### `DecodeLimits`
+
+```csharp
+Chuvadi.Pdf.Images.ImageDecodeLimits? DecodeLimits
+```
+
+Gets or initialises the image-decoder size ceilings (3.37.0 cp8, D-731). When `null` (the default) `Chuvadi.Pdf.Images.ImageDecodeLimits.Default` is used. Set a custom instance to raise or lower the per-image, frame-count and total-animation-pixel limits for the images being converted.
 
 ---
 

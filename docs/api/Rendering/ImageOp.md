@@ -130,6 +130,14 @@ double[]? Decode
 
 The image's `/Decode` array (3.31), or null when absent.
 
+### `RawFastPathSafe`
+
+```csharp
+bool RawFastPathSafe
+```
+
+N-2 (D-495): true only when `PixelData` is genuine 8-bit DeviceGray/RGB/CMYK samples with no `/Decode` — i.e. safe for a sink's fast raw-to-image path. False for JPEG 2000, non-device colour spaces (ICCBased N=4, Lab, Cal*, Separation, DeviceN), `/Decode`-bearing or sub-8-bit images: those a sink must decode through `ImageDecoding`, never interpret as raw pixels (which rendered colour noise or wrong colour).
+
 ### `IsStencilMask`
 
 ```csharp

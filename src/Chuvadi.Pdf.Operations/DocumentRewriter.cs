@@ -6,6 +6,7 @@
 using System.Collections.Generic;
 using System.IO;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.IO;
 using Chuvadi.Pdf.Objects;
 using Chuvadi.Pdf.Primitives;
@@ -111,7 +112,7 @@ internal sealed class DocumentRewriter
     }
 
     /// <summary>Writes the rewritten document to <paramref name="output"/>.</summary>
-    internal void Write(Stream output)
+    internal void Write(Stream output, SourceEncryptionLock? preserveEncryption = null)
     {
         List<PdfIndirectObject> allObjects = new List<PdfIndirectObject>();
 
@@ -129,7 +130,7 @@ internal sealed class DocumentRewriter
 
         allObjects.AddRange(_added);
 
-        PdfWriter.Write(output, allObjects, BuildTrailer());
+        PdfWriter.Write(output, allObjects, BuildTrailer(), null, preserveEncryption: preserveEncryption);
     }
 
     private PdfDictionary BuildTrailer()

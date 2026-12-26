@@ -24,7 +24,7 @@ The conformance level to target.
 byte[]? OutputIntentIccProfile
 ```
 
-An ICC RGB output profile for the output intent. When null, a bundled public-domain sRGB profile is used.
+An ICC output profile for the output intent. The component count (`/N`) is read from the profile header, so a Gray, RGB or CMYK profile may be supplied; a CMYK output intent (3.37.0, #76) lets the document use DeviceCMYK colour. When null, a bundled public-domain sRGB profile is used.
 
 ### `OutputConditionIdentifier`
 

@@ -14,6 +14,7 @@
 
 using System;
 using System.Runtime.CompilerServices;
+using Chuvadi.Pdf.ColorManagement;
 using Chuvadi.Pdf.Filters;
 using Chuvadi.Pdf.Objects;
 using Chuvadi.Pdf.Primitives;
@@ -80,6 +81,9 @@ public sealed class ResolvedColorSpace
     private readonly double[]? _matrix;
     private readonly double[]? _labRange;
 
+    // ICCBased: the parsed embedded profile, when usable (3.37.0, D-445).
+    private readonly IccProfile? _iccProfile;
+
     private ResolvedColorSpace(
         Family kind,
         int componentCount,
@@ -91,7 +95,8 @@ public sealed class ResolvedColorSpace
         double[]? whitePoint = null,
         double[]? gamma = null,
         double[]? matrix = null,
-        double[]? labRange = null)
+        double[]? labRange = null,
+        IccProfile? iccProfile = null)
     {
         _kind = kind;
         _componentCount = componentCount;
@@ -104,6 +109,7 @@ public sealed class ResolvedColorSpace
         _gamma = gamma;
         _matrix = matrix;
         _labRange = labRange;
+        _iccProfile = iccProfile;
     }
 
     /// <summary>Gets the colour-space family.</summary>
@@ -114,6 +120,70 @@ public sealed class ResolvedColorSpace
 
     /// <summary>Gets a value indicating whether this is a Pattern space.</summary>
     public bool IsPattern => _kind == Family.Pattern;
+
+    /// <summary>
+    /// Gets whether this space carries a usable embedded ICC profile that
+    /// <see cref="ToRgb"/> applies: an ICCBased space whose profile is a device
+    /// (Gray/RGB/CMYK) transform matching the component count (3.37.0, D-445).
+    /// When false, <see cref="ToRgb"/> uses the alternate/math path.
+    /// </summary>
+    public bool HasIccTransform => IccUsable();
+
+    /// <summary>
+    /// Picks the colour space through which a 4-component (CMYK) colour should be
+    /// converted to RGB for a shading or vector fill (3.37.0, #61): the content's
+    /// own space when it is an ICCBased /N 4 profile; otherwise the document's CMYK
+    /// <paramref name="outputIntent"/> when the content space is DeviceCMYK (or
+    /// absent). Returns null when neither applies — the caller then uses the naive
+    /// subtractive math. Separation/DeviceN and non-CMYK spaces return null (they
+    /// convert through their own <see cref="ToRgb"/>).
+    /// </summary>
+    /// <param name="contentSpace">The content's declared colour space, or null.</param>
+    /// <param name="outputIntent">The document's CMYK output-intent space, or null.</param>
+    /// <returns>The space to convert CMYK through, or null for the naive path.</returns>
+    public static ResolvedColorSpace? CmykConverter(ResolvedColorSpace? contentSpace, ResolvedColorSpace? outputIntent)
+    {
+        if (contentSpace is not null
+            && contentSpace.Kind == Family.IccBased
+            && contentSpace.ComponentCount == 4
+            && contentSpace.HasIccTransform)
+        {
+            return contentSpace;
+        }
+
+        if (outputIntent is not null && (contentSpace is null || contentSpace.Kind == Family.DeviceCmyk))
+        {
+            return outputIntent;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The default <c>/Decode</c> ranges for an image in this space (PDF
+    /// 32000-1:2008 §8.9.5.2, Table 89): two values (min, max) per component.
+    /// [0, 1] for the device, CIE, ICC and tint (Separation/DeviceN) spaces;
+    /// [0, 100] for Lab's L* and the space's a*/b* range for the others. Used by
+    /// the raster decoder to map raw samples of any space to colour components
+    /// (H-15, D-490).
+    /// </summary>
+    /// <returns>A <c>2 × ComponentCount</c> array of (min, max) pairs.</returns>
+    public double[] DefaultDecode()
+    {
+        if (_kind == Family.Lab)
+        {
+            double[] range = _labRange ?? new double[] { -100.0, 100.0, -100.0, 100.0 };
+            return new double[] { 0.0, 100.0, range[0], range[1], range[2], range[3] };
+        }
+
+        double[] decode = new double[_componentCount * 2];
+        for (int i = 0; i < _componentCount; i++)
+        {
+            decode[(i * 2) + 1] = 1.0;
+        }
+
+        return decode;
+    }
 
     /// <summary>
     /// Converts colour components to sRGB. Components shorter than
@@ -151,9 +221,17 @@ public sealed class ResolvedColorSpace
                 return LabToRgb(At(components, 0), At(components, 1), At(components, 2));
 
             case Family.IccBased:
-                return _alternate is not null
-                    ? _alternate.ToRgb(components)
-                    : FallbackByCount(components);
+                {
+                    double[]? icc = TryIccToRgb(components);
+                    if (icc is not null)
+                    {
+                        return icc;
+                    }
+
+                    return _alternate is not null
+                        ? _alternate.ToRgb(components)
+                        : FallbackByCount(components);
+                }
 
             case Family.Indexed:
                 return IndexedToRgb(At(components, 0));
@@ -269,7 +347,34 @@ public sealed class ResolvedColorSpace
             _ => new ResolvedColorSpace(Family.DeviceRgb, 3),
         };
 
-        return new ResolvedColorSpace(Family.IccBased, n, alternate: alternate);
+        // 3.37.0 (D-445): parse the embedded profile so the ICC transform drives
+        // the colour; the alternate stays as the fallback for a profile that is
+        // absent, malformed, or a non-device input space.
+        IccProfile? profile = TryParseIccProfile(stream);
+
+        return new ResolvedColorSpace(Family.IccBased, n, alternate: alternate, iccProfile: profile);
+    }
+
+    private static IccProfile? TryParseIccProfile(PdfStream stream)
+    {
+        try
+        {
+            byte[] bytes = DecodeStream(stream);
+            if (bytes.Length < 128)
+            {
+                return null;
+            }
+
+            return IccProfile.Parse(bytes);
+        }
+        catch (IccException)
+        {
+            return null;
+        }
+        catch (FilterException)
+        {
+            return null;
+        }
     }
 
     private static ResolvedColorSpace? ParseIndexed(PdfArray array, PdfObjectStore objects)
@@ -469,6 +574,45 @@ public sealed class ResolvedColorSpace
 
         double[] altComponents = _tint.Evaluate(input);
         return _alternate.ToRgb(altComponents);
+    }
+
+    // Converts through the embedded ICC profile when one parsed and its input
+    // space matches this space's component count (3.37.0, D-445). Returns null to
+    // fall back to the alternate/math path when the profile is absent, has an
+    // unexpected channel count, or is not a device (Gray/RGB/CMYK) input space.
+    private bool IccUsable()
+    {
+        if (_iccProfile is null)
+        {
+            return false;
+        }
+
+        int channels = _iccProfile.Channels;
+        if (channels < 1 || channels != _componentCount)
+        {
+            return false;
+        }
+
+        IccColorSpace space = _iccProfile.ColorSpace;
+        return space == IccColorSpace.Gray || space == IccColorSpace.Rgb || space == IccColorSpace.Cmyk;
+    }
+
+    private double[]? TryIccToRgb(double[] components)
+    {
+        if (!IccUsable())
+        {
+            return null;
+        }
+
+        int channels = _iccProfile!.Channels;
+        double[] input = new double[channels];
+        for (int i = 0; i < channels; i++)
+        {
+            input[i] = Clamp01(At(components, i));
+        }
+
+        (double r, double g, double b) = _iccProfile.ToSrgb(input);
+        return new double[] { Clamp01(r), Clamp01(g), Clamp01(b) };
     }
 
     private double[] FallbackByCount(double[] components)

@@ -412,4 +412,27 @@ internal interface IContentOperatorSink
     void UnknownOperator(string op)
     {
     }
+
+    // ── Graphics-state-depth policy (3.37.0, D-421 / D-436 B) ──────────────
+
+    /// <summary>
+    /// When <see langword="true"/>, the walker warns through
+    /// <see cref="GraphicsStateDepthExceeded"/> and keeps drawing once the
+    /// graphics-state nesting exceeds <see cref="PdfLimits.MaxGraphicsStateDepth"/>,
+    /// instead of throwing <see cref="PdfLimitExceededException"/>. Render sinks
+    /// (raster, SVG) set this; extraction and conversion leave it
+    /// <see langword="false"/> so the limit still throws. Default
+    /// <see langword="false"/>.
+    /// </summary>
+    bool WarnOnGraphicsStateDepth => false;
+
+    /// <summary>
+    /// Called once per walk, when the graphics-state nesting first exceeds the
+    /// limit and <see cref="WarnOnGraphicsStateDepth"/> is <see langword="true"/>.
+    /// The sink surfaces a warning; the walk then continues. Default no-op.
+    /// </summary>
+    /// <param name="depth">The nesting depth that crossed the limit.</param>
+    void GraphicsStateDepthExceeded(int depth)
+    {
+    }
 }

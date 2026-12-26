@@ -57,6 +57,8 @@ internal static class ContentStreamWalker
         List<PdfToken> operands = new();
         int tokensSinceCheck = 0;
         int qDepth = 0;
+        bool warnedDepth = false;
+        int gsOverflow = 0;
 
         while (true)
         {
@@ -161,14 +163,51 @@ internal static class ContentStreamWalker
 
             // 3.36.0 (D-410 A): bound the graphics-state nesting of this
             // content stream so a run of a million unbalanced "q"s cannot grow
-            // the sink's state stack without limit.
+            // the sink's state stack without limit. 3.37.0 (D-421 / D-436 B):
+            // render sinks warn once and keep drawing; others still throw.
             if (token.RawText == "q")
             {
-                PdfWorkScope.CheckGraphicsStateDepth(++qDepth);
+                qDepth++;
+                if (!sink.WarnOnGraphicsStateDepth)
+                {
+                    PdfWorkScope.CheckGraphicsStateDepth(qDepth);
+                }
+                else if (PdfWorkScope.IsGraphicsStateDepthExceeded(qDepth))
+                {
+                    // F-1 (D-830): past the limit, warn once and do NOT push state
+                    // onto the sink — count the extra save instead, so a run of
+                    // millions of unbalanced "q"s stays bounded in memory (d541's
+                    // warn path kept pushing and ran out of a 3 GB heap, where
+                    // 3.36.0 refused the file at once). The matching "Q" takes from
+                    // the overflow count first, so the sink sees only balanced q/Q
+                    // pairs up to the limit. State changed inside nesting past the
+                    // limit is not restored by its "Q", but no real producer nests
+                    // that deep.
+                    if (!warnedDepth)
+                    {
+                        warnedDepth = true;
+                        sink.GraphicsStateDepthExceeded(qDepth);
+                    }
+
+                    gsOverflow++;
+                    operands.Clear();
+                    continue;
+                }
             }
-            else if (token.RawText == "Q" && qDepth > 0)
+            else if (token.RawText == "Q")
             {
-                qDepth--;
+                if (gsOverflow > 0)
+                {
+                    gsOverflow--;
+                    qDepth--;
+                    operands.Clear();
+                    continue;
+                }
+
+                if (qDepth > 0)
+                {
+                    qDepth--;
+                }
             }
 
             Dispatch(token.RawText, operands, sink);

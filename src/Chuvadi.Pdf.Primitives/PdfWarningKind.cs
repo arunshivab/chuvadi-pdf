@@ -50,4 +50,67 @@ public enum PdfWarningKind
     /// unmasked). The reason says which (3.34.0).
     /// </summary>
     ImageSkipped,
+
+    /// <summary>
+    /// A document-rewriting operation (merge, page rotate/reorder/delete/extract,
+    /// annotation add) could not carry the source's structure tree
+    /// (<c>/StructTreeRoot</c> — the tags that drive PDF/UA and reflow) into the
+    /// output, so the output is untagged; the rest of the high-value structure
+    /// (bookmarks, named destinations, form fields, page labels, language, title)
+    /// is preserved (3.37.0, D-421, IO-04 / 0.10c).
+    /// </summary>
+    StructureTreeDropped,
+
+    /// <summary>
+    /// A page's graphics-state nesting (<c>q</c> without a matching <c>Q</c>)
+    /// exceeded <see cref="PdfLimits.MaxGraphicsStateDepth"/> while rendering to a
+    /// raster image or to SVG. The render warns and keeps drawing rather than
+    /// failing (text extraction and redaction still throw). Other memory bounds
+    /// remain in force (3.37.0, D-421 / D-436 B).
+    /// </summary>
+    GraphicsStateDepthExceeded,
+
+    /// <summary>
+    /// The document's bookmark (outline) tree nests deeper than the reader's
+    /// supported depth (256 levels), so the items below that depth are not read —
+    /// and an operation that preserves outlines (such as merge) keeps only the
+    /// levels that were read. The shallower bookmarks are intact (3.37.0,
+    /// backlog #77 / DOC-01).
+    /// </summary>
+    OutlineDepthTruncated,
+
+    /// <summary>
+    /// A malformed JBIG2 image stream was decoded by taking a lenient recovery rather
+    /// than failing: an out-of-range symbol-dictionary export run was capped to the
+    /// symbols available, or a text region that referred to no symbol dictionary fell
+    /// back to the dictionaries decoded so far. A spec-valid stream never triggers these
+    /// recoveries, so the image is a best effort from damaged data; the reason says which
+    /// recovery was taken (3.37.0, D-477).
+    /// </summary>
+    Jbig2RecoveryApplied,
+
+    /// <summary>
+    /// A document carrying a digital signature (a signed <c>/ByteRange</c>, or a
+    /// permissions dictionary <c>/Perms</c>) was rewritten after the caller opted
+    /// in to doing so — by any write path (save, redaction, linearization,
+    /// compression, merge, stamp, flatten, crop and the rest). The rewrite
+    /// renumbers the file's objects and so invalidates the existing signature; the
+    /// caller accepted that by passing the opt-in option (3.37.0, D-528; extended
+    /// to every write path in D-530). Without the opt-in the operation fails
+    /// closed instead. Linearization raises this only when the caller supplies a
+    /// warning sink (<c>PdfWriter.WriteLinearized</c> has no document of its own).
+    /// </summary>
+    SignaturesInvalidated,
+
+    /// <summary>
+    /// A stamp operation (<see cref="T:Chuvadi.Pdf.Operations.PageStamper"/>) drew
+    /// a stamp whose <em>source</em> document carried a digital signature. The
+    /// source is only read — its page is imported as a form XObject and its bytes
+    /// are never rewritten — so the source file's own signature is untouched, but
+    /// the signed appearance is not carried into the stamped output as a valid
+    /// signature. The target document is still guarded for invalidation in the
+    /// ordinary way (<see cref="SignaturesInvalidated"/>); this warning concerns
+    /// the read-only source only, and the operation proceeds (3.37.0, D-632, N-1).
+    /// </summary>
+    StampSourceSignatureNotCarried,
 }

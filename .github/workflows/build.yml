@@ -39,6 +39,20 @@ jobs:
             exit 1
           fi
 
+      - name: Reject lazy whole-file assertions in tests
+        run: |
+          # D-508 §A: a whole-file leak/retention check must walk the WHOLE file
+          # (PdfFileOracle: xref + raw scan + decoded streams), never the lazily
+          # loaded doc.Objects.Objects set — a negative assertion over that set
+          # passes vacuously when the object was never loaded. Ban the pattern in
+          # test code so the vacuous shape cannot return.
+          lazy=$(git ls-files 'tests/**/*.cs' | xargs grep -nE '\.Objects\.Objects\b' 2>/dev/null || true)
+          if [ -n "$lazy" ]; then
+            echo "::error::Test asserts over the lazily-loaded object set (.Objects.Objects). Use PdfFileOracle (whole-file) instead:"
+            echo "$lazy"
+            exit 1
+          fi
+
   # ── API docs freshness check ──────────────────────────────────────────────
   docs:
     name: docs-up-to-date

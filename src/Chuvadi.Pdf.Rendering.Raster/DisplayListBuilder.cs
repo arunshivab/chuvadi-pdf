@@ -53,6 +53,10 @@ namespace Chuvadi.Pdf.Rendering.Raster;
 /// </remarks>
 public static class DisplayListBuilder
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static PageDisplayList Build(PdfPage page, PdfObjectStore objects, OptionalContentVisibility optionalContent, AnnotationMode annotations, double hintingScale, bool lightHinting, bool autohintFallback) => Build(page, objects, optionalContent, annotations, hintingScale, lightHinting, autohintFallback, false, null, null);
+
     /// <summary>
     /// Builds a display list for the page's content stream.
     /// </summary>
@@ -109,18 +113,35 @@ public static class DisplayListBuilder
     /// <param name="hintingScale">Device scale (DPI/72) for grid-fitting; 0 disables hinting.</param>
     /// <param name="lightHinting">When true, grid-fit the Y axis only.</param>
     /// <param name="autohintFallback">When true, fonts with no hinting programs are autohinted.</param>
+    /// <param name="viewerStyleStreamJoin">
+    /// When <see langword="true"/>, the page's content streams are joined without
+    /// the §7.8.2 whitespace separator (matching Poppler for a string split across
+    /// streams); default <see langword="false"/> is spec-correct (3.37.0, backlog #73).
+    /// </param>
+    /// <param name="cmykOutputIntent">
+    /// The document's CMYK output-intent colour space, used to convert DeviceCMYK
+    /// vector fills/strokes/glyphs through a profile (3.37.0, #61); null keeps the
+    /// naive path. ICCBased /N 4 fills always use their own profile regardless.
+    /// </param>
+    /// <param name="cjkFallback">
+    /// A caller-supplied fallback face for code points the resolved font has no
+    /// glyph for, chiefly non-embedded CJK (3.37.0, #69); null draws nothing for
+    /// such code points, as before.
+    /// </param>
     /// <returns>The page's display list.</returns>
     /// <exception cref="ArgumentNullException">An argument is null.</exception>
     public static PageDisplayList Build(
         PdfPage page, PdfObjectStore objects, OptionalContentVisibility optionalContent, AnnotationMode annotations,
-        double hintingScale = 0.0, bool lightHinting = false, bool autohintFallback = true)
+        double hintingScale = 0.0, bool lightHinting = false, bool autohintFallback = true, bool viewerStyleStreamJoin = false,
+        ResolvedColorSpace? cmykOutputIntent = null,
+        Chuvadi.Pdf.Fonts.Rendering.FallbackFont? cjkFallback = null)
     {
         ArgumentNullException.ThrowIfNull(page);
         ArgumentNullException.ThrowIfNull(objects);
         ArgumentNullException.ThrowIfNull(optionalContent);
 
-        Worker worker = new Worker(objects, hintingScale, lightHinting, autohintFallback, optionalContent) { Annotations = annotations };
-        byte[] content = annotations == AnnotationMode.FormFieldsOnly ? Array.Empty<byte>() : ContentStreamLoader.Load(page.Contents, objects, page.PageNumber);
+        Worker worker = new Worker(objects, hintingScale, lightHinting, autohintFallback, optionalContent, cmykOutputIntent, cjkFallback) { Annotations = annotations };
+        byte[] content = annotations == AnnotationMode.FormFieldsOnly ? Array.Empty<byte>() : ContentStreamLoader.Load(page.Contents, objects, page.PageNumber, viewerStyleStreamJoin);
         return worker.BuildFromPage(content, page);
     }
 
@@ -180,7 +201,10 @@ public static class DisplayListBuilder
         // cells, soft-mask groups, Type 3 glyphs). A self-referential pattern
         // or form would otherwise recurse until the process dies with an
         // un-catchable StackOverflowException.
-        private const int MaxNestingDepth = 16;
+        // Aligned with the display-list and redaction form-nesting limit (H-9,
+        // D-490): the renderers, text extraction, search and redaction now agree
+        // on 32, so a form that one sink draws is not silently dropped by another.
+        private const int MaxNestingDepth = 32;
         private int _nestingDepth;
 
         private readonly PdfObjectStore _objects;
@@ -234,6 +258,17 @@ public static class DisplayListBuilder
         // BDC /OC sequence is hidden); painting is suppressed while any open
         // sequence is hidden. Graphics state still updates normally.
         private readonly OptionalContentVisibility _visibility;
+
+        // 3.37.0 (#61 cp2, D-468): the document's CMYK output-intent colour space,
+        // used to convert DeviceCMYK fills/strokes/glyphs through a profile instead
+        // of the naive math. Null when the document has no CMYK output intent, or
+        // its profile is unreadable/non-CMYK — then DeviceCMYK stays naive.
+        private readonly ResolvedColorSpace? _cmykOutputIntent;
+
+        // 3.37.0 (#69 cp1): a caller-supplied fallback face for code points the
+        // resolved font has no glyph for (chiefly non-embedded CJK). Null = opt-out
+        // (the missing glyph draws nothing, as before).
+        private readonly Chuvadi.Pdf.Fonts.Rendering.FallbackFont? _cjkFallback;
 
         // 3.27: fallbacks are reported, not silent. Shared with sub-workers so
         // the page number and the once-per-subject rule cover forms too.
@@ -294,9 +329,13 @@ public static class DisplayListBuilder
 
         public Worker(
             PdfObjectStore objects, double hintingScale = 0.0, bool lightHinting = false,
-            bool autohintFallback = true, OptionalContentVisibility? visibility = null)
+            bool autohintFallback = true, OptionalContentVisibility? visibility = null,
+            ResolvedColorSpace? cmykOutputIntent = null,
+            Chuvadi.Pdf.Fonts.Rendering.FallbackFont? cjkFallback = null)
         {
             _visibility = visibility ?? OptionalContentVisibility.AllVisible;
+            _cmykOutputIntent = cmykOutputIntent;
+            _cjkFallback = cjkFallback;
             _objects = objects;
             _reporter = new WarningReporter(objects.OnWarning);
             _hintingScale = hintingScale;
@@ -886,6 +925,16 @@ public static class DisplayListBuilder
                 "content " + (_xobjectSubject ?? "(page)"),
                 reason + " What came before is drawn; the rest is left out.");
 
+        /// <inheritdoc />
+        public bool WarnOnGraphicsStateDepth => true;
+
+        /// <inheritdoc />
+        public void GraphicsStateDepthExceeded(int depth) =>
+            _reporter.Report(
+                PdfWarningKind.GraphicsStateDepthExceeded,
+                "content " + (_xobjectSubject ?? "(page)"),
+                "The graphics-state nesting (q without a matching Q) exceeds the limit; the page is drawn anyway, with deeper nesting kept.");
+
         // A curve operator with no current point at all (no m before it):
         // skipped, as Poppler does ("No current point"), now with a warning.
         private void SkipWithoutCurrentPoint(string op) =>
@@ -942,6 +991,41 @@ public static class DisplayListBuilder
             // /SMask — soft mask (PDF §11.6.5.2). /None clears any active mask; a
             // dictionary installs a luminosity or alpha masking group.
             ReadSoftMask(gs);
+
+            // /AIS — alpha-is-shape (PDF §11.3.7.3). When true the constant alpha
+            // and soft mask act as shape, not opacity; this only diverges from
+            // the ordinary result inside a group, so it marks the subtree for
+            // shape-channel compositing (#68 cp39, D-460).
+            if (gs.TryGetValue(PdfName.Intern("AIS"), out PdfPrimitive? aisv)
+                && _objects.Resolve(aisv ?? PdfNull.Value) is PdfBoolean ais)
+            {
+                _state.AlphaIsShape = ais.Value;
+                if (ais.Value)
+                {
+                    _subtreeUsesShape = true;
+                }
+            }
+
+            // /OP (stroke) and /op (fill) overprint, and /OPM overprint mode
+            // (PDF §8.6.3, §8.6.3.2). /op defaults to /OP when absent. Honoured by
+            // the CMYK compositing path; ignored on the ordinary RGB paint path.
+            if (gs.TryGetValue(PdfName.Intern("OP"), out PdfPrimitive? opv)
+                && _objects.Resolve(opv ?? PdfNull.Value) is PdfBoolean op)
+            {
+                _state.StrokeOverprint = op.Value;
+                _state.FillOverprint = op.Value;
+            }
+
+            if (gs.TryGetValue(PdfName.Intern("op"), out PdfPrimitive? opfv)
+                && _objects.Resolve(opfv ?? PdfNull.Value) is PdfBoolean opFill)
+            {
+                _state.FillOverprint = opFill.Value;
+            }
+
+            if (gs.TryGetValue(PdfName.Intern("OPM"), out PdfPrimitive? _))
+            {
+                _state.OverprintMode = gs.GetNumber(PdfName.Intern("OPM"), 0.0) != 0.0 ? 1 : 0;
+            }
         }
 
         private void ReadSoftMask(PdfDictionary gs)
@@ -1016,7 +1100,7 @@ public static class DisplayListBuilder
                 return new PageDisplayList(new List<RenderOp>(), 0, 0);
             }
 
-            Worker sub = new Worker(_objects, _hintingScale, _lightHinting, _autohintFallback, _visibility);
+            Worker sub = new Worker(_objects, _hintingScale, _lightHinting, _autohintFallback, _visibility, _cmykOutputIntent, _cjkFallback);
             sub._nestingDepth = _nestingDepth + 1;
             sub._reporter = _reporter;
             sub._shared = _shared;
@@ -1129,6 +1213,126 @@ public static class DisplayListBuilder
             return Math.Abs(l1 - l2) <= tol && Math.Abs(dot) <= tol;
         }
 
+        // 3.37.0 (shadings cp44, D-463): emits a Type 1 (function-based) shading as
+        // a FunctionShadeOp, sampled per pixel over its 2-D /Domain mapped into
+        // page space by /Matrix × CTM. Returns false when the shading is not Type 1
+        // (the caller falls through to the axial/radial path); true once a Type 1
+        // shading is handled (emitted, or skipped with a warning when malformed).
+        private bool TryEmitFunctionShadeOp(
+            PdfPrimitive shadingRef, Transform ctm, IReadOnlyList<ClipPath>? clips, double alpha)
+        {
+            PdfPrimitive resolved = _objects.Resolve(shadingRef);
+            PdfDictionary? dict = (resolved as PdfStream)?.Dictionary ?? resolved as PdfDictionary;
+            if (dict is null || (int)dict.GetNumber(PdfName.Intern("ShadingType"), -1) != 1)
+            {
+                return false;
+            }
+
+            double[] domain = new double[] { 0.0, 1.0, 0.0, 1.0 };
+            if (dict.TryGetValue(PdfName.Intern("Domain"), out PdfPrimitive? domainObj)
+                && _objects.Resolve(domainObj ?? PdfNull.Value) is PdfArray domainArray
+                && domainArray.Count >= 4)
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    domain[i] = domainArray.GetNumber(i);
+                }
+            }
+
+            if (!dict.TryGetValue(PdfName.Intern("Function"), out PdfPrimitive? functionObj))
+            {
+                _reporter.Report(
+                    PdfWarningKind.ShadingSkipped,
+                    WarningReporter.Describe("shading", shadingRef),
+                    "A function-based (Type 1) shading has no /Function. The paint is skipped.");
+                return true;
+            }
+
+            PdfFunction function;
+            try
+            {
+                function = PdfFunction.Parse(functionObj, _objects);
+            }
+            catch (ContentException ex)
+            {
+                _reporter.Report(
+                    PdfWarningKind.ShadingSkipped,
+                    WarningReporter.Describe("shading", shadingRef),
+                    ex.Message + " The paint is skipped.");
+                return true;
+            }
+
+            Transform matrix = ReadMatrixEntry(dict, "Matrix");
+            ResolvedColorSpace? colorSpace = dict.TryGetValue(PdfName.Intern("ColorSpace"), out PdfPrimitive? csObj)
+                ? ResolvedColorSpace.Parse(csObj, _objects)
+                : null;
+
+            EmitOp(new FunctionShadeOp(
+                function,
+                domain,
+                matrix.Multiply(ctm),
+                colorSpace,
+                function.OutputCount,
+                clips)
+            {
+                Alpha = alpha,
+                CmykConverter = ResolvedColorSpace.CmykConverter(colorSpace, _cmykOutputIntent),
+            });
+            return true;
+        }
+
+        // 3.37.0 (shadings cp45/cp46, D-464): emits a mesh shading as a MeshShadeOp,
+        // its triangles decoded by the shared PdfMeshShading parser and baked to page
+        // space. Types 4/5 are Gouraud triangle meshes; Types 6/7 (Coons/tensor patch
+        // meshes) are tessellated into triangles by the parser. Returns false when not
+        // a Type 4–7 mesh; true once handled (emitted, or skipped with a warning when
+        // unreadable).
+        private bool TryEmitMeshShadeOp(
+            PdfPrimitive shadingRef, Transform ctm, IReadOnlyList<ClipPath>? clips, double alpha)
+        {
+            if (_objects.Resolve(shadingRef) is not PdfStream stream)
+            {
+                return false;
+            }
+
+            int type = (int)stream.Dictionary.GetNumber(PdfName.Intern("ShadingType"), -1);
+            if (type is not (4 or 5 or 6 or 7))
+            {
+                return false;
+            }
+
+            byte[] data = ContentStreamLoader.Decode(stream, _objects);
+            PdfMeshShading? mesh = PdfMeshShading.Parse(stream.Dictionary, data, _objects, _cmykOutputIntent);
+            if (mesh is null)
+            {
+                _reporter.Report(
+                    PdfWarningKind.ShadingSkipped,
+                    WarningReporter.Describe("shading", shadingRef),
+                    "A mesh (Type " + type.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                        + ") shading could not be decoded. The paint is skipped.");
+                return true;
+            }
+
+            List<MeshShadeOp.MeshTriangle> triangles = new List<MeshShadeOp.MeshTriangle>(mesh.Triangles.Count);
+            foreach (PdfMeshShading.Triangle t in mesh.Triangles)
+            {
+                triangles.Add(new MeshShadeOp.MeshTriangle(
+                    MeshVertex(t.A, mesh, ctm),
+                    MeshVertex(t.B, mesh, ctm),
+                    MeshVertex(t.C, mesh, ctm)));
+            }
+
+            EmitOp(new MeshShadeOp(triangles, clips) { Alpha = alpha });
+            return true;
+        }
+
+        private static MeshShadeOp.Vertex MeshVertex(PdfMeshShading.Vertex vertex, PdfMeshShading mesh, Transform ctm)
+        {
+            PointF page = ctm.TransformPoint(new PointF(vertex.X, vertex.Y));
+            (double r, double g, double b) = mesh.VertexRgb(vertex.Components);
+            return new MeshShadeOp.Vertex(page.X, page.Y, ColorF.FromRgb((float)r, (float)g, (float)b));
+        }
+
         // Emits a ShadeOp for a shading dictionary under the given
         // shading-space-to-page transform and clip set. Returns false when the
         // shading type is unsupported (e.g. mesh shadings 4-7) — the paint is
@@ -1136,10 +1340,25 @@ public static class DisplayListBuilder
         private bool TryEmitShadeOp(
             PdfPrimitive shadingRef, Transform ctm, IReadOnlyList<ClipPath>? clips, double alpha)
         {
+            // 3.37.0 (shadings cp44, D-463): a Type 1 (function-based) shading is
+            // evaluated per pixel over its 2-D domain and takes its own op; it
+            // cannot reduce to the 1-D stop model used for axial/radial below.
+            if (TryEmitFunctionShadeOp(shadingRef, ctm, clips, alpha))
+            {
+                return true;
+            }
+
+            // 3.37.0 (shadings cp45, D-464): a Type 4/5 Gouraud triangle mesh is
+            // Gouraud-filled from decoded triangles and takes its own op.
+            if (TryEmitMeshShadeOp(shadingRef, ctm, clips, alpha))
+            {
+                return true;
+            }
+
             PdfShading shading;
             try
             {
-                shading = PdfShading.Parse(shadingRef, _objects);
+                shading = PdfShading.Parse(shadingRef, _objects, _cmykOutputIntent);
             }
             catch (ContentException ex)
             {
@@ -1374,7 +1593,7 @@ public static class DisplayListBuilder
                 return;
             }
 
-            Worker sub = new Worker(_objects, _hintingScale, _lightHinting, _autohintFallback, _visibility);
+            Worker sub = new Worker(_objects, _hintingScale, _lightHinting, _autohintFallback, _visibility, _cmykOutputIntent, _cjkFallback);
             sub._nestingDepth = _nestingDepth + 1;
             sub._reporter = _reporter;
             sub._shared = _shared;
@@ -1498,9 +1717,68 @@ public static class DisplayListBuilder
         }
 
         // Paint colours with the constant ExtGState alpha (/ca, /CA) folded in.
-        private ColorF EffectiveFill => ApplyAlpha(_state.FillColor, _state.FillAlpha * _groupAlpha);
+        // In a shape-engaged group (#68 cp39) opacity is NOT folded: the op keeps
+        // its native colour (so CMYK survives) and carries opacity separately in
+        // RenderOp.Opacity, which the shape compositor applies.
+        private ColorF EffectiveFill => _separateOpacity
+            ? _state.FillColor
+            : ApplyAlpha(_state.FillColor, _state.FillAlpha * _groupAlpha);
 
-        private ColorF EffectiveStroke => ApplyAlpha(_state.StrokeColor, _state.StrokeAlpha * _groupAlpha);
+        private ColorF EffectiveStroke => _separateOpacity
+            ? _state.StrokeColor
+            : ApplyAlpha(_state.StrokeColor, _state.StrokeAlpha * _groupAlpha);
+
+        // #61 (3.37.0): the ICC-profiled sRGB for a CMYK fill/stroke/glyph whose
+        // colour space is ICC-based, resolved once at emit and carried on the op
+        // for the RGB deposit, alongside the native CMYK (which the CMYK-group path
+        // still uses). Null when no ICC conversion applies — DeviceCMYK with no
+        // profile stays on the op's naive colour, so there is no silent colour shift
+        // where there is no profile.
+        private ColorF? FillDisplayRgb => IccDisplayRgb(_state.FillColorSpace, _state.FillColor);
+
+        private ColorF? StrokeDisplayRgb => IccDisplayRgb(_state.StrokeColorSpace, _state.StrokeColor);
+
+        private ColorF? IccDisplayRgb(ResolvedColorSpace? space, ColorF color)
+        {
+            if (color.Space != ColorSpace.Cmyk)
+            {
+                return null;
+            }
+
+            // cp1: an ICCBased /N 4 fill converts through its own embedded profile.
+            if (space is not null && space.ComponentCount == 4 && space.HasIccTransform)
+            {
+                return ThroughIcc(space, color);
+            }
+
+            // cp2 (D-468): a plain DeviceCMYK fill (the k operator leaves the space
+            // null; an explicit /DeviceCMYK space has Kind DeviceCmyk) converts
+            // through the document's CMYK output intent when one is present.
+            // Separation/DeviceN that resolve to CMYK keep the naive path.
+            if (_cmykOutputIntent is not null && (space is null || space.Kind == ResolvedColorSpace.Family.DeviceCmyk))
+            {
+                return ThroughIcc(_cmykOutputIntent, color);
+            }
+
+            return null;
+        }
+
+        private static ColorF? ThroughIcc(ResolvedColorSpace space, ColorF color)
+        {
+            double[] rgb = space.ToRgb(new double[] { color.C0, color.C1, color.C2, color.C3 });
+            return rgb.Length >= 3
+                ? ColorF.FromRgb((float)rgb[0], (float)rgb[1], (float)rgb[2])
+                : null;
+        }
+
+        // #68 cp39 (D-460): per-op opacity and alpha-is-shape, carried on the op
+        // only in a shape-engaged group (otherwise opacity is folded into the
+        // colour above and these stay at their defaults — 1 and false).
+        private double FillOpacity => _separateOpacity ? _state.FillAlpha * _groupAlpha : 1.0;
+
+        private double StrokeOpacity => _separateOpacity ? _state.StrokeAlpha * _groupAlpha : 1.0;
+
+        private bool EmitAlphaIsShape => _separateOpacity && _state.AlphaIsShape;
 
         // 3.34.0: the constant alpha (/ca) in effect where a transparency-group
         // form is drawn (§11.6.6), applied to everything the group paints. The
@@ -1511,6 +1789,16 @@ public static class DisplayListBuilder
         // whose content set /ca 1 painted fully opaque (found with the
         // Phase B test-bench file safedocs-0206).
         private double _groupAlpha = 1.0;
+
+        // #68 cp39 (D-460): set once this worker has painted anything under
+        // /AIS or emitted a shape-engaged (knockout or AIS-bearing) group, so an
+        // enclosing group knows its subtree needs shape-channel compositing.
+        private bool _subtreeUsesShape;
+
+        // #68 cp39 (D-460): when true (a shape-engaged group's interior) opacity
+        // is carried on each op rather than folded into its colour, so native
+        // colour survives and shape/opacity stay separable.
+        private bool _separateOpacity;
 
         private static ColorF ApplyAlpha(ColorF color, double alpha)
         {
@@ -1529,7 +1817,7 @@ public static class DisplayListBuilder
             else if (_state.FillValid && !_currentPath.IsEmpty)
             {
                 Path transformed = TransformPath(_currentPath, _state.Ctm);
-                EmitOp(new FillPathOp(transformed, EffectiveFill, rule, SnapshotClips()) { BlendMode = _state.BlendMode, SoftMask = _state.SoftMask });
+                EmitOp(new FillPathOp(transformed, EffectiveFill, rule, SnapshotClips()) { BlendMode = _state.BlendMode, SoftMask = _state.SoftMask, Opacity = FillOpacity, AlphaIsShape = EmitAlphaIsShape, Overprint = _state.FillOverprint, OverprintMode = _state.OverprintMode, DisplayRgb = FillDisplayRgb });
             }
 
             ApplyDeferredClip();
@@ -1552,7 +1840,7 @@ public static class DisplayListBuilder
             {
                 Path transformed = TransformPath(_currentPath, _state.Ctm);
                 StrokeStyle style = BuildStrokeStyle();
-                EmitOp(new StrokePathOp(transformed, style, SnapshotClips()) { BlendMode = _state.BlendMode, SoftMask = _state.SoftMask, Pen = Pen(), UserWidth = _state.LineWidth, UserDash = _state.DashPattern, UserDashOffset = _state.DashOffset });
+                EmitOp(new StrokePathOp(transformed, style, SnapshotClips()) { BlendMode = _state.BlendMode, SoftMask = _state.SoftMask, Pen = Pen(), UserWidth = _state.LineWidth, UserDash = _state.DashPattern, UserDashOffset = _state.DashOffset, Opacity = StrokeOpacity, AlphaIsShape = EmitAlphaIsShape, Overprint = _state.StrokeOverprint, OverprintMode = _state.OverprintMode, DisplayRgb = StrokeDisplayRgb });
             }
 
             ApplyDeferredClip();
@@ -1577,7 +1865,7 @@ public static class DisplayListBuilder
                 }
                 else if (_state.FillValid)
                 {
-                    EmitOp(new FillPathOp(transformed, EffectiveFill, rule, snapshot) { BlendMode = _state.BlendMode, SoftMask = _state.SoftMask });
+                    EmitOp(new FillPathOp(transformed, EffectiveFill, rule, snapshot) { BlendMode = _state.BlendMode, SoftMask = _state.SoftMask, Opacity = FillOpacity, AlphaIsShape = EmitAlphaIsShape, Overprint = _state.FillOverprint, OverprintMode = _state.OverprintMode, DisplayRgb = FillDisplayRgb });
                 }
 
                 if (_state.StrokePattern is not null)
@@ -1587,7 +1875,7 @@ public static class DisplayListBuilder
                 else if (_state.StrokeValid)
                 {
                     StrokeStyle style = BuildStrokeStyle();
-                    EmitOp(new StrokePathOp(transformed, style, snapshot) { BlendMode = _state.BlendMode, SoftMask = _state.SoftMask, Pen = Pen(), UserWidth = _state.LineWidth, UserDash = _state.DashPattern, UserDashOffset = _state.DashOffset });
+                    EmitOp(new StrokePathOp(transformed, style, snapshot) { BlendMode = _state.BlendMode, SoftMask = _state.SoftMask, Pen = Pen(), UserWidth = _state.LineWidth, UserDash = _state.DashPattern, UserDashOffset = _state.DashOffset, Opacity = StrokeOpacity, AlphaIsShape = EmitAlphaIsShape, Overprint = _state.StrokeOverprint, OverprintMode = _state.OverprintMode, DisplayRgb = StrokeDisplayRgb });
                 }
             }
 
@@ -1777,7 +2065,7 @@ public static class DisplayListBuilder
             }
             else if (mode is 0 or 2 or 4 or 6 && _state.FillValid)
             {
-                EmitOp(new DrawGlyphOp(placed, EffectiveFill, SnapshotClips()) { BlendMode = _state.BlendMode, SoftMask = _state.SoftMask });
+                EmitOp(new DrawGlyphOp(placed, EffectiveFill, SnapshotClips()) { BlendMode = _state.BlendMode, SoftMask = _state.SoftMask, Opacity = FillOpacity, AlphaIsShape = EmitAlphaIsShape, Overprint = _state.FillOverprint, OverprintMode = _state.OverprintMode, DisplayRgb = FillDisplayRgb });
             }
 
             if (mode is 1 or 2 or 5 or 6 && _state.StrokePattern is not null)
@@ -1791,7 +2079,7 @@ public static class DisplayListBuilder
             }
             else if (mode is 1 or 2 or 5 or 6 && _state.StrokeValid)
             {
-                EmitOp(new StrokePathOp(placed, BuildStrokeStyle(), SnapshotClips()) { BlendMode = _state.BlendMode, SoftMask = _state.SoftMask, Pen = Pen(), UserWidth = _state.LineWidth, UserDash = _state.DashPattern, UserDashOffset = _state.DashOffset });
+                EmitOp(new StrokePathOp(placed, BuildStrokeStyle(), SnapshotClips()) { BlendMode = _state.BlendMode, SoftMask = _state.SoftMask, Pen = Pen(), UserWidth = _state.LineWidth, UserDash = _state.DashPattern, UserDashOffset = _state.DashOffset, Opacity = StrokeOpacity, AlphaIsShape = EmitAlphaIsShape, Overprint = _state.StrokeOverprint, OverprintMode = _state.OverprintMode, DisplayRgb = StrokeDisplayRgb });
             }
 
             if (mode >= 4)
@@ -2224,7 +2512,7 @@ public static class DisplayListBuilder
                 return new PageDisplayList(new List<RenderOp>(), 0, 0);
             }
 
-            Worker sub = new Worker(_objects, _hintingScale, _lightHinting, _autohintFallback, _visibility);
+            Worker sub = new Worker(_objects, _hintingScale, _lightHinting, _autohintFallback, _visibility, _cmykOutputIntent, _cjkFallback);
             sub._nestingDepth = _nestingDepth + 1;
             sub._reporter = _reporter;
             sub._shared = _shared;
@@ -2453,7 +2741,7 @@ public static class DisplayListBuilder
             // 3.35.0 (E2): vertical writing (a -V CMap, /WMode 1): each glyph
             // is placed with its position vector (§9.7.4.3, /W2 /DW2) and the
             // text moves down by its vertical advance.
-            bool vertical = CurrentEncodingCMap()?.IsVertical ?? false;
+            bool vertical = IsVerticalFont();
             foreach ((int charCode, int cid, int _, int length) in CompositeCodes(raw))
             {
                 PdfWorkScope.CountOperators();
@@ -2658,6 +2946,24 @@ public static class DisplayListBuilder
         private readonly Dictionary<string, Chuvadi.Pdf.Fonts.PredefinedCMap?> _encodingCMapCache =
             new Dictionary<string, Chuvadi.Pdf.Fonts.PredefinedCMap?>(StringComparer.Ordinal);
 
+        // Whether the current font writes vertically (D-502). CurrentEncodingCMap
+        // only recognises a predefined /Encoding NAME (Identity-V and so on), so
+        // a Type0 font whose /Encoding is an EMBEDDED CMap stream with /WMode 1
+        // was drawn horizontally here with no warning — the raster equivalent of
+        // the display-list N-1a gap. PdfFont.IsVertical reads the embedded CMap's
+        // writing mode (token + dictionary), so routing the check through it
+        // makes the raster renderer lay the column out vertically too.
+        private bool IsVerticalFont()
+        {
+            Chuvadi.Pdf.Fonts.PredefinedCMap? cmap = CurrentEncodingCMap();
+            if (cmap is not null && cmap.IsVertical)
+            {
+                return true;
+            }
+
+            return GetPdfFont()?.IsVertical ?? false;
+        }
+
         private void ShowTextCompositeSubstitute(byte[] raw, RenderableFont substitute, bool emit)
         {
             Chuvadi.Pdf.Fonts.PdfFont? pdfFont = GetPdfFont();
@@ -2665,7 +2971,7 @@ public static class DisplayListBuilder
             List<(int Code, int Cid, int Start, int Length)> codes = CompositeCodes(raw);
             bool viaCMap = CurrentEncodingCMap() is { } cmap && !cmap.Name.StartsWith("Identity-", StringComparison.Ordinal);
             int count = codes.Count;
-            bool vertical = CurrentEncodingCMap()?.IsVertical ?? false;
+            bool vertical = IsVerticalFont();
             int[] cids = new int[count];
             string[] texts = new string[count];
             for (int k = 0; k < count; k++)
@@ -2717,6 +3023,17 @@ public static class DisplayListBuilder
                 if (text.Length > 0 && emit)
                 {
                     Path glyphPath = substitute.GetGlyphPath(text[0], _state.FontSize);
+                    if (glyphPath.IsEmpty && _cjkFallback is not null)
+                    {
+                        // #69 cp1: the bundled substitute has no CJK glyphs; draw the
+                        // code point from the caller-supplied fallback face instead.
+                        int codePoint = char.ConvertToUtf32(text, 0);
+                        if (IsCjkCodePoint(codePoint))
+                        {
+                            glyphPath = _cjkFallback.GetGlyphPath(codePoint, _state.FontSize);
+                        }
+                    }
+
                     if (!glyphPath.IsEmpty && vertical)
                     {
                         // 3.35.0 (E2): placed by its position vector.
@@ -2741,9 +3058,21 @@ public static class DisplayListBuilder
             }
         }
 
+        // 3.37.0 (#69): the main CJK Unicode blocks a bundled fallback face is
+        // consulted for — Han (incl. Ext A), kana, bopomofo, Hangul, CJK symbols
+        // and compatibility/fullwidth forms, and the astral CJK extensions.
+        private static bool IsCjkCodePoint(int cp) =>
+            (cp >= 0x1100 && cp <= 0x11FF)
+            || (cp >= 0x3000 && cp <= 0x9FFF)
+            || (cp >= 0xAC00 && cp <= 0xD7AF)
+            || (cp >= 0xF900 && cp <= 0xFAFF)
+            || (cp >= 0xFE30 && cp <= 0xFE4F)
+            || (cp >= 0xFF00 && cp <= 0xFFEF)
+            || (cp >= 0x20000 && cp <= 0x2FA1F);
+
         private void AdvanceByWidth(int cid, (Dictionary<int, double> Widths, double Default) widths)
         {
-            if (CurrentEncodingCMap()?.IsVertical ?? false)
+            if (IsVerticalFont())
             {
                 double ty = (VerticalMetrics(cid).W1 / 1000.0 * _state.FontSize) + _state.CharacterSpacing;
                 _textMatrix = new Transform(1, 0, 0, 1, 0, ty).Multiply(_textMatrix);
@@ -3300,14 +3629,14 @@ public static class DisplayListBuilder
                 Type1FontRenderer? created = Type1FontRenderer.Create(fontFile, fd, _objects);
                 if (created is null)
                 {
-                    _reporter.Report(PdfWarningKind.FontSubstituted, "font /" + _state.FontName, "the embedded Type 1 font program could not be read; the text is drawn with a substitute font");
+                    _reporter.Report(PdfWarningKind.FontSubstituted, "font /" + _state.FontName, "the embedded Type 1 font program could not be read; a standard fallback font is used where one exists, otherwise the text is not drawn");
                 }
 
                 return created;
             }
             catch (System.Exception abortCheck) when (!PdfWorkScope.IsAbort(abortCheck))
             {
-                _reporter.Report(PdfWarningKind.FontSubstituted, "font /" + _state.FontName, "the embedded Type 1 font program could not be read (" + abortCheck.Message + "); the text is drawn with a substitute font");
+                _reporter.Report(PdfWarningKind.FontSubstituted, "font /" + _state.FontName, "the embedded Type 1 font program could not be read (" + abortCheck.Message + "); a standard fallback font is used where one exists, otherwise the text is not drawn");
                 return null;
             }
         }
@@ -3415,7 +3744,7 @@ public static class DisplayListBuilder
                 _reporter.Report(
                     PdfWarningKind.FontSubstituted,
                     "font /" + _state.FontName,
-                    "the embedded font program could not be read (" + ex.Message + "); the text is drawn with a substitute font");
+                    "the embedded font program could not be read (" + ex.Message + "); a standard fallback font is used where one exists, otherwise the text is not drawn");
                 return null;
             }
         }
@@ -3643,7 +3972,87 @@ public static class DisplayListBuilder
                 return;
             }
 
+            // H-7 (D-495): an image mask filled with an axial shading pattern is
+            // composited per pixel — the gradient shows through the mask, not a
+            // flat fill colour. The decoder paints the stencil in _state.FillColor
+            // and leaves its 1-bit alpha; here each opaque pixel is recoloured from
+            // the shading at that pixel's worker-space position.
+            if (ReadBoolEntry(xobjStream.Dictionary, "ImageMask") && _state.FillPattern is not null)
+            {
+                BakeAxialShadingIntoStencil(frame, _state.FillPattern);
+            }
+
             EmitOp(new DrawImageOp(frame, _state.Ctm, SnapshotClips(), _state.FillAlpha * _groupAlpha) { BlendMode = _state.BlendMode, SoftMask = _state.SoftMask });
+        }
+
+        // H-7 (D-495): recolours a decoded stencil's opaque pixels from an axial
+        // shading pattern, per pixel. A non-axial shading or any failure leaves the
+        // flat fill in place (bounded). The gradient axis and the stencil pixels
+        // are both projected into worker space, so no inverse transform is needed.
+        private void BakeAxialShadingIntoStencil(ImageFrame frame, PdfPrimitive pattern)
+        {
+            PdfDictionary? dict = pattern as PdfDictionary ?? (pattern as PdfStream)?.Dictionary;
+            if (dict is null || ReadIntEntry(dict, "PatternType") != 2
+                || !dict.TryGetValue(PdfName.Intern("Shading"), out PdfPrimitive? shadingRef))
+            {
+                return;
+            }
+
+            PdfShading shading;
+            try
+            {
+                shading = PdfShading.Parse(shadingRef, _objects, _cmykOutputIntent);
+            }
+            catch (ContentException)
+            {
+                return;
+            }
+
+            if (!shading.IsAxial || shading.Coords.Length < 4)
+            {
+                return;
+            }
+
+            Transform patternMatrix = ReadMatrixEntry(dict, "Matrix");
+            PointF a0 = patternMatrix.TransformPoint(new PointF(shading.Coords[0], shading.Coords[1]));
+            PointF a1 = patternMatrix.TransformPoint(new PointF(shading.Coords[2], shading.Coords[3]));
+            double vx = a1.X - a0.X;
+            double vy = a1.Y - a0.Y;
+            double lenSq = (vx * vx) + (vy * vy);
+            if (lenSq <= 1e-9)
+            {
+                return;
+            }
+
+            byte[] samples = new byte[256 * 3];
+            for (int i = 0; i < 256; i++)
+            {
+                double t = i / 255.0;
+                double sd = shading.DomainStart + (t * (shading.DomainEnd - shading.DomainStart));
+                (double cr, double cg, double cb) = shading.EvaluateRgb(sd);
+                samples[i * 3] = (byte)Math.Round(Math.Clamp(cr, 0, 1) * 255);
+                samples[(i * 3) + 1] = (byte)Math.Round(Math.Clamp(cg, 0, 1) * 255);
+                samples[(i * 3) + 2] = (byte)Math.Round(Math.Clamp(cb, 0, 1) * 255);
+            }
+
+            int w = frame.Width;
+            int h = frame.Height;
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w; x++)
+                {
+                    (byte b, byte g, byte r, byte a) = frame.Pixels.GetPixelBgra(x, y);
+                    if (a == 0)
+                    {
+                        continue;
+                    }
+
+                    PointF p = _state.Ctm.TransformPoint(new PointF((x + 0.5) / w, 1.0 - ((y + 0.5) / h)));
+                    double tt = (((p.X - a0.X) * vx) + ((p.Y - a0.Y) * vy)) / lenSq;
+                    int idx = (int)Math.Round(Math.Clamp(tt, 0, 1) * 255);
+                    frame.Pixels.SetPixelBgra(x, y, samples[(idx * 3) + 2], samples[(idx * 3) + 1], samples[idx * 3], a);
+                }
+            }
         }
 
         private void EmitFormXObject(PdfStream xobjStream, PdfDictionary? outerResources)
@@ -3686,6 +4095,13 @@ public static class DisplayListBuilder
             // worker (identity CTM, fresh path/text state, fresh stack).
             if (_nestingDepth >= MaxNestingDepth)
             {
+                // H-9 (D-490): a form nested past the limit is not drawn; warn
+                // rather than drop it silently.
+                _reporter.Report(
+                    PdfWarningKind.ContentOperatorSkipped,
+                    "form XObject",
+                    "a form XObject nested deeper than " + MaxNestingDepth.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    + " levels is not drawn.");
                 return;
             }
 
@@ -3709,12 +4125,17 @@ public static class DisplayListBuilder
             bool group = IsTransparencyGroup(xobjStream.Dictionary);
             bool knockout = group && GroupFlag(xobjStream.Dictionary, "K");
 
-            PageDisplayList BuildInner(bool layered)
+            // #68 cp39 (D-460): set from the built subtree — true when the form's
+            // content painted anything under /AIS or held a shape-engaged group.
+            bool innerUsesShape = false;
+
+            PageDisplayList BuildInner(bool layered, bool separateOpacity)
             {
-                Worker sub = new Worker(_objects, _hintingScale, _lightHinting, _autohintFallback, _visibility);
+                Worker sub = new Worker(_objects, _hintingScale, _lightHinting, _autohintFallback, _visibility, _cmykOutputIntent, _cjkFallback);
                 sub._nestingDepth = _nestingDepth + 1;
                 sub._reporter = _reporter;
                 sub._shared = _shared;
+                sub._separateOpacity = separateOpacity;
 
                 // A form XObject inherits the graphics state in effect at the Do
                 // (PDF 32000-1:2008 §8.10.1), not the defaults: since 3.32.0
@@ -3765,6 +4186,7 @@ public static class DisplayListBuilder
                     ContentStreamWalker.Walk(formContent, sub);
                 }
 
+                innerUsesShape = sub._subtreeUsesShape;
                 return new PageDisplayList(sub._ops, 0, 0);
             }
 
@@ -3777,11 +4199,31 @@ public static class DisplayListBuilder
             double layerAlpha = _groupAlpha * _state.FillAlpha;
             bool mayNeedLayer = group
                 && (layerAlpha < 1.0 || _state.BlendMode != PdfBlendMode.Normal || _state.SoftMask is not null);
-            PageDisplayList inner = BuildInner(knockout);
-            bool layer = knockout || (mayNeedLayer && inner.Ops.Count > 1);
+            // 3.37.0 (#68, D-457): a CMYK-blend-space group must be layered
+            // whenever two or more objects can overlap, even with group alpha 1
+            // and a Normal group blend, because the per-object blends have to be
+            // accumulated in CMYK — not folded into each object in RGB.
+            GroupBlendSpace blendSpace = group ? GroupBlendSpaceOf(xobjStream.Dictionary) : GroupBlendSpace.Rgb;
+            bool isolated = group && GroupFlag(xobjStream.Dictionary, "I");
+            PageDisplayList inner = BuildInner(knockout, false);
+            // #68 cp39 (D-460): a knockout group, or one whose subtree paints
+            // under /AIS, needs shape-channel compositing. Such a group is forced
+            // to layer when objects can overlap, and its interior is rebuilt with
+            // opacity carried separately so shape and opacity stay distinct.
+            bool shapeEngaged = group && (knockout || innerUsesShape);
+            bool layer = knockout
+                || (mayNeedLayer && inner.Ops.Count > 1)
+                || (blendSpace == GroupBlendSpace.Cmyk && inner.Ops.Count > 1)
+                || (shapeEngaged && inner.Ops.Count > 1);
             if (layer && !knockout)
             {
-                inner = BuildInner(true);
+                inner = BuildInner(true, shapeEngaged);
+            }
+            else if (knockout && isolated)
+            {
+                // #68 cp39c (D-460): an isolated knockout group composites through
+                // the shape path, so rebuild its interior with opacity separated.
+                inner = BuildInner(true, true);
             }
 
             // Composition: form-local · outer CTM (row-vector convention)
@@ -3797,8 +4239,18 @@ public static class DisplayListBuilder
                 Layered = layer,
                 LayerAlpha = layer ? layerAlpha : 1.0,
                 Knockout = knockout,
-                Isolated = group && GroupFlag(xobjStream.Dictionary, "I"),
+                Isolated = isolated,
+                BlendSpace = blendSpace,
+                ShapeEngaged = shapeEngaged,
             });
+
+            // #68 cp39 (D-460): a shape-engaged group makes its enclosing
+            // subtree shape-engaged too, so the parent group layers and
+            // composites with the shape channel.
+            if (shapeEngaged)
+            {
+                _subtreeUsesShape = true;
+            }
         }
 
         private int ReadIntEntry(PdfDictionary dict, string key) => ImagePixelDecoder.ReadInt(_objects, dict, key);
@@ -3809,6 +4261,26 @@ public static class DisplayListBuilder
             form.TryGetValue(PdfName.Intern("Group"), out PdfPrimitive? group)
             && _objects.ResolveAs<PdfDictionary>(group ?? PdfNull.Value) is PdfDictionary g
             && ReadBoolEntry(g, key);
+
+        // The group's blend colour space (PDF 32000-1:2008 §11.4.7): CMYK when
+        // the group's /CS is DeviceCMYK or an ICCBased space with four
+        // components, otherwise RGB (the default, and what every release before
+        // 3.37.0 did for every group). A /CS that does not resolve to a device
+        // or ICCBased colour space directly leaves the group on the RGB path.
+        private GroupBlendSpace GroupBlendSpaceOf(PdfDictionary form)
+        {
+            if (!form.TryGetValue(PdfName.Intern("Group"), out PdfPrimitive? groupPrim)
+                || _objects.ResolveAs<PdfDictionary>(groupPrim ?? PdfNull.Value) is not PdfDictionary g
+                || !g.TryGetValue(PdfName.Intern("CS"), out PdfPrimitive? csPrim))
+            {
+                return GroupBlendSpace.Rgb;
+            }
+
+            ResolvedColorSpace? space = ResolvedColorSpace.Parse(_objects.Resolve(csPrim ?? PdfNull.Value), _objects);
+            return space is not null && space.ComponentCount == 4
+                ? GroupBlendSpace.Cmyk
+                : GroupBlendSpace.Rgb;
+        }
 
         private bool IsTransparencyGroup(PdfDictionary form) =>
             form.TryGetValue(PdfName.Intern("Group"), out PdfPrimitive? group)

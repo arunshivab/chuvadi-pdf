@@ -10,6 +10,695 @@ rationale live in `docs/CHANGE-LOG.md` (an append-only decision log,
 numbered A01..ANN).
 
 ---
+## [3.37.0] - 2026-12-26
+
+### Changed
+
+- **Binary compatibility with 3.36.0 is preserved (D-535).** Several 3.37.0
+  changes added trailing parameters to existing public methods (the
+  signature-invalidation / encryption-preserve opt-ins, `OnWarning`, hinting and
+  diagnostics options). Source callers were unaffected, but the added parameters
+  changed the compiled method signatures, so assemblies built against 3.36.0
+  would have failed with `MissingMethodException`. Each prior signature is now
+  restored as an overload, so a 3.36.0-compiled binary links and runs against
+  3.37.0 without recompiling. The restored overloads forward the 3.37.0 **safe
+  defaults**, so the new protections reach old binaries too: a 3.36.0-compiled
+  caller that rewrites a **signed** PDF (`Save`, `Merge`, `Flatten`, the stampers
+  and the rest of the write surface — and consumers such as Print that flatten a
+  signed PDF into a temporary copy) now gets `SignedDocumentModificationException`
+  instead of silently invalidating the signature as 3.36.0 did. One write path
+  differs in how it refuses: `PdfRepairer.Repair` refuses a signed input through
+  its report rather than by throwing — it writes no output, sets
+  `SignatureRefused`, and adds a warning (D-632 requires `Repair` never throw). To
+  keep rewriting a signed PDF, recompile against 3.37.0 and pass
+  `allowSignatureInvalidation: true` (or `allowSignedOverwrite: true`) explicitly.
+  This signed-PDF refusal is one of several behaviour changes an unrecompiled
+  3.36.0 binary sees when it runs against the 3.37.0 assemblies; the rest:
+    - a `Merge` (or other multi-source write) of two or more **separately
+      encrypted** inputs — even with identical settings — with no explicit
+      `Encryption` and no named source lock now throws
+      `EncryptionLockMismatchException`; 3.36.0 merged them into one **decrypted**
+      file. Pass an explicit `Encryption`, name one source's lock to preserve, or
+      decrypt the inputs first; an encrypted input plus plain ones still merges,
+      decrypted (see "Encryption preserved — or refused on mismatch — across page
+      operations" below);
+    - a PNG over 256&#160;Mpx is now refused (the `PngDecoder` ceiling above);
+    - an Adam7-interlaced PNG now decodes where 3.36.0 threw (see "Adam7-interlaced
+      PNG decoding" below);
+    - the image decoder shared by the raster, SVG and print/vector sinks now draws
+      images the 3.36.0 renderer skipped — **JPEG 2000** (JPXDecode),
+      **16-bit-per-component** Gray/RGB/CMYK (ICCBased included), **2- and 4-bit**
+      images, and the **CalGray, CalRGB, Lab, Separation and DeviceN** colour
+      spaces — so an unrecompiled binary (Print's vector route included) that
+      renders such a PDF now shows those images instead of skipping them (see
+      "Renderer decodes more image kinds" below);
+    - `ImageEmbedder` / `ImagePdfConverter` now accept **GIF** input, which 3.36.0
+      rejected (see "GIF image decoding" below).
+  These are not the only changes an unrecompiled binary sees: every behaviour
+  change listed under Changed, Added and Fixed reaches it too, because they sit
+  behind unchanged entry points. The most visible ones are collected under
+  "Behaviour changes for existing callers" below.
+  SDK package validation runs against the previous release at pack time to keep the
+  surface compatible; the one brand-new package (`Chuvadi.Pdf.Codecs.Jpeg2000`),
+  which has no 3.36.0 baseline, is exempt.
+- **`PngDecoder.Decode(byte[])` / `Decode(Stream)` now apply the default pixel
+  ceiling (G-1, D-755).** The restored one-argument overloads forward
+  `ImageDecodeLimits.Default` (a 256&#160;Mpx ceiling). 3.36.0 had no ceiling, so a
+  binary built against it now refuses a valid PNG larger than 256&#160;Mpx (for
+  example a 17,000&#160;×&#160;17,000 image) that it previously decoded. The ceiling
+  is a resource guard rather than a behaviour switch, so it stays on for old
+  binaries; recompile and call the overload that takes `ImageDecodeLimits` with a
+  larger (or unbounded) instance to raise it. The hard `Array.MaxLength`-based
+  allocation guard still applies regardless.
+- **`CommonPatterns.UsPhone` regex refined (D-733, N-1).** The US-phone
+  redaction pattern now also matches a parenthesised area code followed by a dot
+  (for example `(555).123-4567`) and is anchored more precisely. `UsPhone` is a
+  public `const string`, so the C# compiler copies its value into each caller at
+  compile time: a binary built against 3.36.0 keeps the old pattern until it is
+  recompiled against 3.37.0; a source rebuild picks up the new one.
+- **ICC colour types moved to the `Chuvadi.Pdf.ColorManagement` namespace**
+  (D-448, recorded intended break). `ColorConversion`, `IccColorSpace`,
+  `IccException` and `IccProfile` left the `Chuvadi.Pdf.Color` namespace. They
+  stay in the `Chuvadi.Pdf.Color` package, so only a `using` change is needed.
+  This is the one intended public-API break in 3.37.0 and is recorded in the
+  package's compatibility-suppression list; every other public API is unchanged.
+- **FlateDecode inflation is much faster, with byte-identical output** (D-531).
+  The inflater decoded each Huffman symbol with a linear scan over every code in
+  the block and appended output a byte at a time through a `List<byte>`. It now
+  resolves a symbol by indexing the canonical codes by length, and expands a
+  back-reference with a single block copy into a growable `byte[]`. The decoded
+  bytes are unchanged — verified byte-for-byte against the runtime's own zlib on
+  the whole test corpus (522 FlateDecode streams across the repository's PDFs,
+  plus large image streams) — but decoding is roughly 4.5× faster on an 8-bit
+  image stream and ~20× faster on a 16-bit one, which is what dominated the time
+  to render image-heavy pages and to open large compressed documents. The
+  growable buffer's capacity growth is computed in `long` and clamped to
+  `Array.MaxLength`, so output beyond a single array throws `FilterException`
+  rather than overflowing an `int` and spinning forever; decoding under a
+  `PdfLimits` that caps the decoded size still fails fast long before that
+  ceiling (D-632, F-3 — a padded stream inflating past 1 GiB with no size limit
+  previously looped without end, where the earlier inflater had failed fast). On
+  a memory-constrained machine the oversized cases throw `OutOfMemoryException`
+  when the large (up to ~2 GiB) buffer allocation itself fails, before the
+  `FilterException` ceiling is reached — prompt and catchable, as the earlier
+  inflater also was — and a cancelled token stops the decode within milliseconds.
+  Callers decoding untrusted streams without a size cap should still run under a
+  `PdfLimits` that bounds the decoded size (D-632, E-1).
+- **ICC colour-management types moved to the `Chuvadi.Pdf.ColorManagement`
+  namespace** (D-448). `IccProfile`, `IccException`, `IccColorSpace` and
+  `ColorConversion` now live in `Chuvadi.Pdf.ColorManagement` (previously
+  `Chuvadi.Pdf.Color`). The NuGet package id, assembly name and project name
+  remain `Chuvadi.Pdf.Color` — only the C# namespace changed, so any
+  `using Chuvadi.Pdf.Color;` becomes `using Chuvadi.Pdf.ColorManagement;`. No
+  known external consumers (these types were not previously referenced by any
+  other source). The rename frees the simple name `Color` for the
+  `Chuvadi.Pdf.Authoring.Color` type across the solution, which is what lets
+  `ICCBased` colour resolve through the ICC transform engine in the shared
+  rendering colour model.
+
+- **CMYK vector fills convert through ICC** (#61). A DeviceCMYK or ICC-CMYK
+  **vector** fill, stroke or glyph now converts to RGB through the ICC engine —
+  the same path CMYK images already use — instead of the naive `(1-C)(1-K)`
+  math, so vector CMYK matches image CMYK. An **ICCBased /N 4** fill uses its own
+  embedded profile; a plain **DeviceCMYK** fill converts through the document's
+  CMYK **output intent** (`/OutputIntents` → `/DestOutputProfile`) when the
+  document declares one. **Behaviour change:** a page that uses ICC-CMYK vector
+  art, or DeviceCMYK vector art in a document with a CMYK output intent, now
+  renders those colours through the profile (previously naive). DeviceCMYK with
+  **no** output intent is unchanged (still naive), so there is no colour shift
+  where there is no profile. New additive API: `RenderOptions.CmykOutputIntent`,
+  `PdfDocument.CmykOutputIntentProfile`, `OutputIntentCmyk`,
+  `RenderOp.DisplayRgb`.
+
+- **Redaction: a form shared across pages is preserved on the pages you did not
+  redact** (RED-07 / D-516 N-2). Redacting a page that draws a form also drawn
+  on a page you did not select no longer blanks that form on the other page: the
+  redacted page keeps the blanked form, and the un-redacted page is given its own
+  reference to an unchanged copy. Forms drawn through the page's own `/XObject`
+  entry, through a nesting form, or through an annotation's appearance are all
+  isolated per page (D-522/D-524/D-526). A placement that still cannot be
+  isolated (its resources are inherited) falls back to the in-place blank and is
+  reported through `RedactionReport.SharedFormsRedactedAcrossPages` — which fires
+  only for that genuine over-redaction. **Behaviour change** from 3.36.0, where a
+  shared form was always blanked under every placement.
+
+### Behaviour changes for existing callers
+
+Every item below sits behind an entry point whose signature is unchanged (or
+restored for binary compatibility), so a program compiled against 3.36.0 and run
+against the 3.37.0 assemblies sees it without recompiling. The first group was
+confirmed by running a 3.36.0-compiled probe on 3.36.0 and on 3.37.0; the second
+was read from the source diff.
+
+- **Joining separately encrypted documents now throws** (D-421). See "Encryption
+  preserved — or refused on mismatch — across page operations" below: two files
+  encrypted separately count as different even with identical settings, so
+  `PageOperations.Merge` throws `EncryptionLockMismatchException` where 3.36.0
+  merged them into one decrypted file. An encrypted file plus a plain one still
+  merges (decrypted), and `Save` of an encrypted file is still decrypted, on both.
+- **Redaction with an out-of-range page index now throws** (RED-10, D-434). A
+  `RedactionRect` whose page index is outside the document makes
+  `Redactor.Apply` / `ApplyWithReport` throw `ArgumentOutOfRangeException` before
+  writing anything. 3.36.0 skipped the rectangle and wrote an unredacted file with
+  no error — a silent redaction miss.
+- **Over-deep `q` nesting: rendering and text extraction warn and continue**
+  (D-421 / D-436, D-434 IO-03, D-815 A2, D-830 F-1). Past
+  `PdfLimits.MaxGraphicsStateDepth`, the raster and SVG renderers draw the page, and
+  `TextExtractor.ExtractText`, `GetTextRuns` and `DocumentSearch` return the page's
+  text, raising the new `PdfWarningKind.GraphicsStateDepthExceeded` instead of
+  throwing `PdfLimitExceededException`. The renderers, `GetTextRuns` and
+  `DocumentSearch` warn once per page; `ExtractText` warns once per content stream it
+  walks, so a page whose form XObjects or annotation appearances are each over-deep
+  reports one warning apiece (a 40-level form chain gives one per form). 3.36.0 threw
+  from the renderers and extracted the text with no warning. `BuildDisplayList` still
+  throws. Past the
+  limit the graphics state is **no longer copied** — the extra saves are counted and
+  matched by their `Q`, not stored — so a page with millions of unbalanced `q` stays
+  bounded in memory on every path (state changed inside nesting past the limit is not
+  restored by its `Q`, which no real producer reaches).
+- **Page-tree repairs change `Pages.Count` and reachable pages** (IO-02, DOC-03,
+  D-434). A `/Count` larger than the file's object count is corrected by walking the
+  page tree, and a page-tree node with no `/Type` is classified by structure (a node
+  with `/Kids` is a `/Pages` node, otherwise a page) instead of being unreachable.
+  3.36.0 threw `PdfCorruptionException` on such pages; 3.37.0 returns them.
+- **`/Decode` is honoured on more images** (H-4, D-490/D-495). An inverting
+  (non-default) `/Decode` is now applied to 8-bit DeviceRGB images and to gray/RGB
+  DCT (JPEG) images, in the raster and SVG renderers. 3.36.0 ignored it and drew
+  such images un-inverted.
+- **Soft masks below or above 8 bits are honoured** (H-3, D-490). A `/SMask` at 1,
+  2, 4 or 16 bits per component is applied; 3.36.0 ignored a non-8-bit mask and
+  painted the masked pixels opaque.
+- **Overprint is simulated** (overprint cp43, D-463). A page that sets overprint
+  (`/OP`, `/op`, `/OPM` in an ExtGState) is composited in CMYK so overprinted
+  colorants combine (PDF §8.6.3); 3.36.0 ignored overprint (knockout). Pages without
+  overprint are unchanged. Past the group-layer caps it falls back silently to the
+  RGB path.
+- **Function-based and mesh shadings are drawn** (cp44–46, D-463/D-464, SH-A). The
+  raster renderer draws Type 1 (function-based) and Type 4–7 (mesh) shadings, and the
+  SVG renderer draws mesh shadings as filled triangles; 3.36.0 skipped them with
+  `ShadingSkipped`. SVG still skips a Type 1 shading (reported).
+- **Shading colours convert through their colour space** (H-6, D-490). Axial/radial
+  shading stops in a Separation, DeviceN, Lab, CalGray or CalRGB space convert through
+  that space; 3.36.0 converted by component count, so a red spot-colour gradient drew
+  as a gray ramp.
+- **ICCBased gray and RGB fills convert through their embedded profile** (D-445);
+  the #61 entry covers CMYK only. An ICCBased fill, stroke or glyph colour with 1 or 3
+  components now converts through its embedded ICC profile (falling back to
+  `/Alternate` when the profile is unusable); 3.36.0 used the alternate space. Colours
+  change wherever the profile is not sRGB-like. 8-bit ICCBased *images* are unchanged.
+- **The built-in Standard 14 substitute outlines changed.** The bundled outlines for
+  non-embedded Standard 14 fonts gained the fi and fl ligatures (U+FB01/FB02) in all 12
+  faces, so a non-embedded `/fi` or `/fl` now draws (3.36.0 drew nothing); 34 glyph
+  outlines in 10 faces were also regenerated with the same extents but moved points, so
+  text in those glyphs (for example Helvetica @, O, Q; Times-Roman & and `(`) renders
+  slightly differently.
+- **Layout text extraction follows the writing direction** (D-453 / #70).
+  `ExtractText(page, PageLayout)` and the display-list text runs used by search order
+  text by the page's dominant writing direction, so text that advances along −x
+  (negative font size, or a page pre-flipped to cancel `/Rotate`) reads in order.
+  Ordinary +x text is unchanged.
+- **Stamping no longer blanks a page whose resources are indirect** (StampWriter /
+  PageStamper). When a page's `/Font` or `/XObject` resource dictionary is an indirect
+  reference, stamps and overlays now merge into it; 3.36.0 replaced it, so the page's
+  own text no longer rendered after stamping.
+- **SVG: images no longer embedded raw** (N-2, N-3, D-495). The SVG renderer decodes
+  non-device, sub-8-bit, `/Decode`-mapped and JPEG 2000 images instead of embedding
+  their raw samples (3.36.0 embedded CalRGB, Lab and ICC samples as RGB pixels, wrong
+  colours), and draws a glyph that maps to no Unicode by its outline instead of a
+  replacement character.
+- **Form-nesting limits raised and aligned** (H-9, D-490/D-495). Form XObjects are
+  entered to 32 levels in the raster renderer (was 16), the display list used by SVG,
+  text runs and search (was 12), and text extraction (was 12); content nested 13–32
+  deep, dropped before, now draws and extracts, and text past the limit raises a
+  warning.
+- **Vertical writing mode** (D-502). An embedded CMap's `/WMode` is read as a token
+  from the CMap body and its stream dictionary (3.36.0 used a substring test that missed
+  a tab or newline and matched inside a comment), and the raster renderer lays out a
+  Type 0 font with an embedded `/Encoding` CMap of `/WMode 1` vertically; 3.36.0 drew it
+  horizontally.
+- **Signing.** `PdfSigner` throws when the private key does not match the certificate
+  (SIG-04; 3.36.0 returned a signature that could not verify); a signature appearance on
+  a `/Rotate` page is counter-rotated to read upright (#70 R-A); and an explicit
+  `PdfSigningOptions.PreserveEncryption` request is refused.
+- **Verification** (SIG-08, SIG-11, SIG-13). `PdfSignatureVerifier` refuses a CMS
+  envelope with more than one signer (3.36.0 verified only the first), sets the new
+  `SignatureVerificationResult.WeakSignerKey` and warns for an RSA key under 2048 bits,
+  and the modification analysis flags an added, unsigned signature widget whose
+  appearance covers half its page or more (overlay attack).
+- **Annotations added keep the catalog** (ANN-01). `AnnotationWriter` now carries
+  bookmarks, named destinations, page labels, `/Lang`, the AcroForm and the structure
+  tree; on a lazily read document 3.36.0 wrote dangling references (bookmarks lost).
+- **Rewrites keep bookmarks and forms, and say when tags are lost** (OPS-03/04,
+  IO-04). Single-document rebuilds carry bookmarks and form fields that 3.36.0 dropped;
+  rewriting a tagged document raises `PdfWarningKind.StructureTreeDropped` (see "Page
+  operations report the tagged-PDF structure tree they drop" below).
+- **Outlines** (#77). `OutlineReader` raises the new
+  `PdfWarningKind.OutlineDepthTruncated` when it drops bookmarks past its depth bound;
+  3.36.0 dropped them silently.
+- **Compression** (H-12). `PdfCompressor` leaves an image with a `/Decode` array
+  unrecompressed; 3.36.0 dropped the `/Decode` and inverted or corrupted it.
+- **Redaction, beyond the entries already listed.** Composite (Type 0) font text is
+  located and removed per character code, not per byte (C-1, D-492); 3.36.0 could keep,
+  move or split covered glyphs. A composite font whose writing mode is indeterminate
+  fails closed for the whole run (D-502 N-1a). `ApplyWithReport` refuses to write when
+  the verifier still finds a pattern match outside page content — metadata, struct
+  `/Alt`/`/T`, layer names, named destinations (RED-19). Pattern redaction runs under
+  `PdfLimits` (IO-03). A blanked CMYK JPEG keeps its colour space (RED-06/07).
+- **Redaction verification** (RED-09, RED-19). `RedactionVerifier` now reports
+  invisible and clip-mode text in a region (3.36.0 passed it), and pattern checks also
+  match secrets written as XML character references in XMP metadata.
+- **Limits on text runs and search** (IO-03). `GetTextRuns` and `DocumentSearch` now
+  run under the document's `PdfLimits`, so a page past `MaxContentOperators` or
+  `MaxMemoryBytes` throws `PdfLimitExceededException` where 3.36.0 kept going.
+  Graphics-state depth is the exception: it warns and continues (see above).
+- **PDF/A.** The CID-width check depends on the level — refused for PDF/A-1b, a warning
+  for 2b — so Chrome-printed input converts to 2b again, as on 3.35.0 (3.36.0 refused
+  it). An annotation shown nowhere (Hidden, Invisible, or NoView and not printed) is
+  removed instead of being made visible (H-13). The output intent's `/N` is read from
+  its profile (#76).
+- **XFA.** Form text outside WinAnsi (Tamil, Indic and others) is drawn with the
+  bundled LiPi faces instead of `?` (#80). A script that fails or exceeds its budget is
+  reported through the new `XfaRenderOptions.ScriptDiagnostics` (XFA-04).
+- **WPF** (D-491/D-495, Windows-only). `WpfRenderer` draws axial, radial and mesh
+  shadings and every image the shared decoder can decode, and reports what it cannot
+  draw (function shadings, Type 3 glyphs, tiling patterns, blend modes, soft masks)
+  through `OnWarning`; 3.36.0 dropped them silently.
+- **New `PdfWarningKind` values.** `StructureTreeDropped`, `GraphicsStateDepthExceeded`
+  and `OutlineDepthTruncated` are new enum values; a caller that switches on the kind
+  sees them as unknown values.
+
+### Added
+
+- **New public API (opt-in; no behaviour change on its own).**
+  - `RenderOptions.ViewerStyleStreamJoin` / `SvgExportOptions.ViewerStyleStreamJoin`
+    (#73) — joins content streams without the §7.8.2 separator, opt-in.
+  - `RenderOptions.CjkFallbackFont`, `FallbackFont`, and `RenderOptions.FallbackFont`
+    (#69) — set a fallback face so non-embedded CJK (or other) text draws real glyphs.
+    The API ships in `Chuvadi.Pdf.Fonts.Rendering`; supply your own `FallbackFont`.
+    The companion `Chuvadi.Pdf.Fonts.Cjk` package (bundled subset faces) is **not
+    published in 3.37.0** — it bundles no faces yet — and arrives in a later release.
+  - `PdfDocument.Save(…, keepEncryption)` and the `PreserveEncryption` /
+    `preserveEncryption` lock on every write path (D-421). The lock type existed in
+    3.36.0 for `PdfCompressor` only.
+  - `EncryptionOptions.WithRawPermissions`.
+  - `TextReadingOrientation`.
+  - `PdfFont.StepGlyphs` / `IsComposite` / `IsVerticalIndeterminate`, and `GlyphStep`.
+  - `ColorF.ToCmyk`.
+  - `PdfWorkScope.Enter(…, onWarning)`, `ReportWarning` and
+    `IsGraphicsStateDepthExceeded`.
+  - `SignatureVerificationResult.WeakSignerKey`.
+  - `XfaRenderOptions.ScriptDiagnostics`.
+
+- **Renderer decodes more image kinds** (D-419, D-490, E.1 / E.3). The image
+  decoder shared by the raster renderer, the SVG renderer and the print/vector
+  sink now draws several image kinds the 3.36.0 renderer skipped (each previously
+  produced a skipped image with a warning):
+  - **JPEG 2000** (JPXDecode) for the supported feature set, via the new
+    `Chuvadi.Pdf.Codecs.Jpeg2000` codec. Unsupported codestream features still skip
+    cleanly rather than drawing noise, and a JPX image's `/SMask`, `/Mask` and
+    stencil masks are applied (H-5, D-490), where before the bare codec frame drew
+    masked pixels opaque.
+  - **16-bit-per-component** DeviceGray, DeviceRGB and DeviceCMYK images, reduced
+    to 8-bit for the raster route (D-419 / E.3). This is the change Print's Vector
+    suite surfaced: a 16-bit gray scan it used as a "left out" example now draws.
+  - **2-bit and 4-bit** gray/RGB/CMYK images.
+  - the **CalGray, CalRGB, Lab, Separation and DeviceN** colour spaces at any
+    supported depth, mapped through each sample's `/Decode` range and the colour
+    space's own conversion. (8-bit ICCBased images were already drawn in 3.36.0,
+    pixel-identically; only the 16-bit ICCBased case is new, covered by the
+    16-bit-per-component item above.)
+
+  No API change to the render entry points, so a 3.36.0-compiled caller that renders
+  through the 3.37.0 assemblies draws these images without recompiling.
+- **Adam7-interlaced PNG decoding** (D-684, 3.37.0 cp1). `PngDecoder` now decodes
+  PNG interlace method 1 (the Adam7 seven-pass scheme, PNG 1.2 §2.6 / RFC 2083),
+  where it previously threw `"PNG Adam7 interlacing is not supported."`. The seven
+  reduced images are de-interlaced onto the full canvas, reusing the existing
+  scanline filter reconstruction per pass, so an interlaced PNG decodes to exactly
+  the pixels of its non-interlaced twin across every supported colour type
+  (grayscale, gray+alpha, RGB, RGBA, palette) and bit depth (including 4-bit
+  sub-byte palette and 16-bit). BCL-only, specs-only. `ImageEmbedder` already
+  routed interlaced PNG through full decode (its raw-IDAT fast path is gated on
+  the non-interlaced case), so embedding an interlaced PNG into a PDF now works
+  too. No API change; an unknown interlace method still throws.
+- **GIF image decoding** (D-690, 3.37.0 cp2). New `GifDecoder` in
+  `Chuvadi.Pdf.Images` decodes a GIF (87a/89a) — a clean-room, BCL-only, specs-only
+  decoder covering the logical screen and colour tables, the variable-length-code
+  LZW image data (GIF89a Appendix F), the optional four-pass row interlace, and the
+  Graphic Control Extension's transparent-colour index (which becomes a fully
+  transparent alpha). `GifDecoder.Decode(byte[]/Stream)` returns the first frame
+  composited onto the logical screen. GIF is now a recognised authoring format:
+  `ImageEmbedder`/`ImagePdfConverter` embed a GIF (the first frame) into a PDF, and
+  a transparent GIF's transparency is carried as a DeviceGray soft mask, exactly
+  like PNG/TIFF alpha. A truncated or non-GIF input throws `ImageException`, never
+  an unhandled error. New additive API: `GifDecoder`, and `Gif` in the authoring
+  format sniffer.
+- **Animated GIF frames** (D-690, 3.37.0 cp3). `GifDecoder.DecodeAll(byte[])` returns
+  every frame of a GIF, each composited onto the logical screen honouring the
+  GIF disposal methods (none / do-not-dispose, restore-to-background,
+  restore-to-previous), so a frame that is a partial rectangle shows the correct
+  persisted or restored background. `ImagePdfConverter`/`ImagePdfOptions` gains
+  **`ExpandGifFrames`** (default **false**): a GIF converts as a single page from
+  its first frame, as before; set it true to render one page per frame, mirroring
+  `ExpandTiffFrames`. New additive API: `GifDecoder.DecodeAll`,
+  `ImagePdfOptions.ExpandGifFrames`.
+- **Image-decoder input hardening and decode limits** (D-708, 3.37.0 cp5). New
+  `ImageDecodeLimits` (in `Chuvadi.Pdf.Images`) carries a pixel ceiling
+  (`MaxPixels`, default 256 Mpx) and a frame ceiling (`MaxFrames`, default 2048),
+  both caller-settable; `ImageDecodeLimits.Default` is used when none is passed.
+  `GifDecoder.Decode`/`DecodeAll` gain two optional parameters —
+  `ImageDecodeLimits? limits` and `Action<string>? onWarning` — that are additive
+  (existing calls are unchanged). Hardening:
+  - **F-1 — oversized images are refused before any allocation.** A tiny file that
+    declares a huge size no longer overflows the size arithmetic or demands
+    gigabytes: the GIF logical screen, each GIF image descriptor, and the PNG IHDR
+    are all checked in 64-bit against the ceiling and rejected with `ImageException`
+    before a pixel buffer is sized. `PixelBuffer` gained a last-ditch guard that
+    rejects dimensions whose byte length overflows a .NET array.
+  - **F-2 — a 6-to-9-byte "GIF…" stub** passed to `ImagePdfConverter.Convert` now
+    fails with `ImageException` from the size measurement instead of an
+    `IndexOutOfRangeException`.
+  - **O-1 — `DecodeAll` is no longer all-or-nothing.** If a frame after the first
+    cannot be decoded, the frames decoded so far are returned and the failure is
+    reported through `onWarning`; the first frame failing is still fatal.
+  - **O-2 — truncated image data is reported, not silently filled.** When the LZW
+    stream ends before the frame is complete, the undecoded pixels are left fully
+    transparent (rather than an opaque made-up colour) and the truncation is
+    reported through `onWarning`.
+  - **O-3 — a runaway animation is stopped by default.** More frames than
+    `MaxFrames`, or an image larger than `MaxPixels`, fails with a clear
+    `ImageException`; the budgets are raised by passing an `ImageDecodeLimits`.
+  The restore-to-background disposal clears to transparency (matching browsers and
+  Pillow, not the literal GIF89a wording) — now stated as a deliberate choice in a
+  code comment. New additive API: `ImageDecodeLimits`; `limits`/`onWarning`
+  parameters on `GifDecoder.Decode`/`DecodeAll`.
+- **Decode warnings reach the image-to-PDF converter, and an animation
+  total-pixel budget** (D-731, 3.37.0 cp8). `ImagePdfConverter` previously called
+  the decoders with no warning sink, so with `ExpandGifFrames` a GIF whose later
+  frame was damaged produced a shorter PDF with no warning (where the first GIF
+  release refused it). `ImagePdfOptions` gains **`OnWarning`** and
+  **`DecodeLimits`**, routed to every decoder call: when `OnWarning` is set, the
+  warnings are delivered and the good frames kept; when it is null,
+  `ExpandGifFrames` refuses a GIF with a damaged later frame (`ImageException`)
+  rather than dropping frames silently. `PngDecoder.Decode` gains the same
+  optional `limits`/`onWarning` parameters for parity. `ImageDecodeLimits` gains
+  **`MaxTotalPixels`** (default 1Gpx), checked before each animation frame is
+  composited, so a few-kilobyte GIF that declares a large screen and many frames
+  can no longer force gigabytes (`MaxPixels` and `MaxFrames` bounded a frame and
+  the count, but not their product). `GifDecoder.DecodeAll` now also keeps the
+  good frames of a GIF that has unexpected data after a complete frame (for
+  example a second GIF concatenated without a trailer), reporting it through
+  `onWarning` instead of discarding everything. New additive API:
+  `ImagePdfOptions.OnWarning`, `ImagePdfOptions.DecodeLimits`,
+  `ImageDecodeLimits.MaxTotalPixels`, `limits`/`onWarning` on `PngDecoder.Decode`.
+- **GIF decode hardening refinements** (D-755). Two follow-ups to the cp8 work:
+  (1) `GifDecoder.DecodeAll` now checks the `MaxTotalPixels` budget **up front**,
+  the moment parsing gives the frame count, before the canvas is allocated or any
+  frame is composited — previously an over-budget animation composited frame after
+  frame until the per-frame check tripped, allocating gigabytes first (the
+  per-frame check stays as a backstop); (2) the single-frame conversion path in
+  `ImagePdfConverter` now applies the same no-sink rule as `ExpandGifFrames`: a
+  truncated GIF with no `OnWarning` sink is **refused** (`ImageException`) rather
+  than written as a page whose missing pixels are silently filled with palette
+  index 0. GIF conversion is new in 3.37.0, so no caller depended on the lenient
+  behaviour; set `OnWarning` to accept the partial image. No API change.
+- **Full JBIG2 decoder for the `JBIG2Decode` filter** (ITU-T T.88 / #22).
+  Clean-room from T.88: MQ arithmetic and Huffman coding throughout; generic
+  regions (templates 0–3 and the extended 16-pixel `EXTTEMPLATE`); symbol
+  dictionaries (arithmetic and Huffman, including refinement/aggregate symbols —
+  `SDREFAGG` with `REFAGGNINST` = 1 and > 1); text regions (arithmetic and
+  Huffman) with symbol-instance refinement (`SBREFINE`); pattern and halftone
+  dictionaries (including MMR-coded); the standalone generic refinement region
+  segment with the auxiliary-buffer page model; code-table segments carrying
+  user-supplied Huffman tables (§B.2); and multi-page streams. Verified
+  pixel-exact against the ITU conformance streams TT3, TT4, TT7, TT9 and TT10
+  (TT3/TT4/TT7 also matching where the reference `jbig2dec` 0.20 does not), with
+  TT1 at `jbig2dec` parity.
+- **JBIG2 recovery warnings surfaced through `PdfOpenOptions.OnWarning`**
+  (#22). On a malformed JBIG2 stream the decoder applies a small set of bounded
+  recoveries — each of which can never change the output of a spec-valid stream —
+  and raises `PdfWarningKind.Jbig2RecoveryApplied` for each, so a best-effort
+  decode is observable rather than silent. The ITU streams TT5, TT6 and TT8
+  decode best-effort under these recoveries (not pixel-exact; `jbig2dec` does not
+  decode them correctly either). New additive API:
+  `PdfWarningKind.Jbig2RecoveryApplied`.
+- **CMYK transparency-group compositing and exact `/AIS` / knockout** (#68).
+  A transparency group whose blend colour space is DeviceCMYK (or ICCBased with
+  four components) now composites its interior **in CMYK**, so separable blend
+  modes act per cyan/magenta/yellow/key channel instead of per RGB channel.
+  Groups that paint under `/AIS` (alpha-is-shape) or are knockout groups
+  composite through a **shape channel** that tracks shape and opacity
+  separately, so `/AIS` and knockout replacement are exact (including in CMYK).
+  Content that uses neither a CMYK group, `/AIS`, nor knockout is rendered
+  exactly as before. New additive API: `GroupBlendSpace`,
+  `NestedDisplayListOp.BlendSpace`/`ShapeEngaged`, `RenderOp.AlphaIsShape`/
+  `Opacity`, and the `CmykBuffer` / `ShapeLayer` buffers.
+- A **DeviceCMYK image** inside a CMYK group now deposits its **native CMYK**
+  ink (sampled through the same geometry as the RGB image compositor) instead of
+  an RGB round-trip, so it blends per cyan/magenta/yellow/key channel with the
+  rest of the group (cp40, D-461). New additive API: `ImageFrame.HasCmyk` /
+  `ImageFrame.GetCmyk` and an optional native-CMYK constructor parameter; the
+  BGRA pixels and every non-CMYK-group image path are unchanged.
+- **Linearized ("fast web view") output** — `PdfWriter.WriteLinearized(Stream,
+  objects, trailer)` writes an ISO 32000-1 Annex F linearized file: objects
+  renumbered so each page's objects are consecutive, a first-page
+  cross-reference section whose trailer chains to the main one, and a primary
+  hint stream (page-offset, shared-object, and — when there are outlines —
+  outline hint tables), plus the `/Linearized` parameter dictionary. Output
+  passes `qpdf --check` with exit 0 and **no warnings** on every document tested
+  (single-object, multi-object and shared-font pages), is silent under Poppler,
+  and opens and round-trips in qpdf, Poppler and MuPDF. For input it cannot lay
+  out as a conformant linearized file — no page reachable from the catalog, a
+  page tree that reaches a node twice, a missing catalog, a duplicated object, a
+  source `/Encrypt` entry (renumbering would break the keys), or a file too
+  large for the hint tables' 32-bit offsets — it throws the new
+  `LinearizedWriteNotSupportedException` (`Chuvadi.Pdf.Primitives`) and writes
+  nothing. Preserving source encryption on a linearized write is not supported.
+- **Linearized-writer design note and a diagnostic shrinker** (D-522).
+  `docs/linearized-writer.md` documents how `PdfWriter.WriteLinearized` works —
+  the Annex F file layout, object renumbering, the copied inherited page
+  attributes, the per-page/shared/document-level object split, hint-table
+  encoding, the single-pass layout with self-check, and every fail-closed case.
+  A test-only tool, `tools/Chuvadi.Pdf.Tools.LinearizeShrink` (`IsPackable=false`,
+  not shipped in any package), narrows a `qpdf --check` warning on Chuvadi's own
+  linearized output down to the smallest input that still draws it, running qpdf
+  only as a black-box checker on Chuvadi's output. No library or test behaviour
+  changed — the linearized writer's bytes are unchanged.
+- **Redaction no longer leaks through over-deep form chains or undrawn resource
+  entries** (D-492 / D-506 F-1 / D-516 N-1 / D-520 D-1). A form nested deeper
+  than the safe collection depth is blanked fail-closed, and the writer drops
+  every object the trailer no longer reaches, so an image, a shared leaf or a
+  cyclic form left orphaned by that blanking carries no recoverable plaintext.
+  A leaf the over-deep path spared because another resource entry still named it,
+  and which nothing draws, is dropped as well; a form drawn through any other
+  scope, or merely unused on a page nobody redacted, is left untouched. New
+  additive API: `PdfWriter.KeepReachableFromTrailer(objects, trailer)`.
+- **The redaction verifier applies the font's writing-mode rule** (D-508 F-2).
+  `RedactionVerifier` tests a vertical column for a vertical font, and both the
+  horizontal band and the vertical column for a composite font whose `/WMode`
+  is indeterminate (fail-closed), matching the redactor, so "verifier clean" no
+  longer misses a vertical or indeterminate glyph in a region. New additive API:
+  `DisplayListFont.IsVertical`, `DisplayListFont.IsVerticalIndeterminate`.
+
+### Fixed
+
+- **Linearized output: per-page hint counts and `/E` corrected for a
+  page-to-catalog back-reference** (D-919, bug fix). When an object a page
+  reaches leads back to the document catalog — a text annotation's `/Data`, a
+  signature's `/Reference`, and the like — the writer now attributes what the
+  page reaches that way to that page, for any page and not only the first. A
+  page tree node reached that way is never counted as a page's object (ISO
+  32000-1 F.3.7: a page's section holds the objects it refers to "except page
+  tree nodes or other page objects"). This corrects the page offset hint
+  table's per-page object count (Table F.4, item 1), the `/E` end-of-first-page
+  offset, and the first-page section membership for such documents. When the
+  first page reaches the catalog and an outline hierarchy exists without
+  `/PageMode /UseOutlines`, that outline hierarchy is placed in the first page
+  section as ordinary first-page objects, without a separate outline hint table
+  (optional; F.4.4 "Generic Hint Tables"), since the page offset and shared
+  object hint tables already locate it. (A later page's own back-reference to an
+  outline hierarchy, and the `/UseOutlines` first-page variant, are improved but
+  can still be flagged by qpdf 12; those rarer shapes are left for a later
+  release.) qpdf 11.x computed these per-page counts the old way and accepted
+  the previous output; qpdf 12.x computes them the corrected way. **No public
+  API change**; output changes only for documents that contain a page-to-catalog
+  back-reference.
+- **Modifying a signed document fails closed — on every write path** (D-528,
+  extended in D-530). A document that carries a digital signature — a signed
+  `/ByteRange` or a catalog `/Perms` — is rewritten only when the caller opts in,
+  because a full rewrite renumbers the file and invalidates the signature. In
+  D-528 this covered redaction, linearization and `PdfDocument.Save`; **D-530
+  moves the check into the shared `PdfWriteGuard`, so every write path refuses a
+  signed document** — fill, flatten, merge, rotate, watermark, stamp, crop,
+  sanitise, font embedding, PDF/A, outlines, assemble, split and a plain save —
+  throwing `SignedDocumentModificationException` unless the caller opts in, and
+  reporting the voided signature through `OnWarning` when it does. Redaction
+  keeps its `RedactionOptions.AllowSignatureInvalidation` opt-in (and
+  `RedactionReport.SignaturesInvalidated`); `PdfDocument.Save` keeps
+  `allowSignedOverwrite`; `PdfWriter.WriteLinearized` keeps
+  `allowSignatureInvalidation` and now takes an optional warning sink so an
+  opted-in linearize can report the voided signature too. **The detector is now
+  thorough and fail-closed** (D-530): it walks the AcroForm field tree with no
+  depth cut-off that answers "not signed" (treating a cyclic or unreadable field
+  structure as signed), and it also finds a signature reachable only from a
+  page's `/Annots` — shapes the D-528 detector missed. **D-531 completes the
+  policy**: every remaining write path now also takes an
+  `allowSignatureInvalidation` opt-in (the same shape as `Save` and redaction),
+  so a signed document can be rewritten deliberately on any path — `FormFiller.Fill`,
+  `AnnotationFlattener.Flatten`, `PageOperations.Merge`/`Assemble`/`SplitPages`/
+  `ExtractPages`/`DeletePages`/`RotatePages`/`ReorderPages`, `PageStamper`,
+  `TextStamper`, `WatermarkStamper`, `PageCropper`, `PdfSanitizer`,
+  `StandardFontEmbedder`, `PdfAWriter`, `OutlineWriter`, `HeaderFooter`,
+  `PageOverlay`, `Imposition`, `DocumentInfo` and `OptionalContentWriter` —
+  refusing by default and reporting the voided signature through `OnWarning` when
+  opted in. New additive API:
+  `PdfDocument.IsSigned`, `RedactionOptions.AllowSignatureInvalidation`,
+  `RedactionReport.SignaturesInvalidated`,
+  `PdfWriter.WriteLinearized(..., allowSignatureInvalidation, onWarning)`,
+  `PdfWarningKind.SignaturesInvalidated`, and an `allowSignatureInvalidation`
+  parameter on every write path listed above. **D-632 closes the three gaps the
+  review found**: the single-page `PageStamper.Place` and `PageStamper.PlaceOnAll`
+  forwarded the opt-in to the inner page-list overload nowhere, so the opt-in
+  could not be used on them (F-1 — every stamp overload now routes through one
+  guard that applies the flag); `PdfRepairer.Repair` rewrote a signed file
+  silently and now refuses it by default — writing no output and returning
+  `RepairReport.SignatureRefused` with a warning, and rewriting only on an
+  `allowSignatureInvalidation` opt-in, keeping repair's report-never-throw
+  contract (F-2); and the low-level `PdfWriter.Write(stream, objects, trailer)`
+  documents that it applies no guard of its own, since it has no document to
+  inspect. With F-1 and F-2 the claim above — every write path refuses a signed
+  document by default — holds across all of them.
+- **A signed stamp *source* is allowed, with a warning** (D-632, N-1). A stamp's
+  source page is only read — imported as a form XObject, its bytes never
+  rewritten — so a signed source no longer refuses the stamp; the write proceeds
+  and a new `PdfWarningKind.StampSourceSignatureNotCarried` warning notes that the
+  signed appearance is not carried into the output as a valid signature. Only the
+  *target* (which is rewritten) is guarded for invalidation. New additive API:
+  `PdfWarningKind.StampSourceSignatureNotCarried`, `RepairReport.SignatureRefused`,
+  and an `allowSignatureInvalidation` parameter on `PdfRepairer.Repair`.
+- **Compression uses the shared signature detector** (D-530, S-3). `PdfCompressor`
+  decided whether a document was signed from the AcroForm `/SigFlags` bit alone,
+  which missed `/Perms`-only, page-reachable and no-`/SigFlags` signatures (and
+  over-refused an unsigned document that merely set `/SigFlags`). It now uses the
+  same fail-closed `PdfDocument.IsSigned`, still skipping a signed document by
+  default (`CompressionSkipReason.Signed`, nothing written) and, with
+  `CompressionOptions.AllowSignedRewrite`, rewriting it and reporting the voided
+  signature through `OnWarning`.
+- **A real that equals a float but needs full precision is written exactly**
+  (D-527, A-3). The single-precision short form (D-523) was used whenever a value
+  equalled a float exactly — but once the magnitude is large a float cannot hold
+  the fraction finely, so the short form read back as a different double (e.g.
+  `-1234567.25` became `-1234567.2`). The short form is now used only when it
+  reads back exactly, or for a value that genuinely needs full double precision
+  to round-trip (a float-computed clip edge such as `0.1f`, which still writes
+  `0.1`); a clean decimal that round-trips in 15 significant digits — most likely
+  read from the source — is written in full, so it is never altered.
+- **Redaction isolates shared forms reached through nesting forms and
+  annotations** (D-526, P-2/P-3). The per-page copy-on-write that keeps a shared
+  form's content on pages that did not redact it (D-522/D-524) covered only a
+  form a page drew through its own `/XObject` entry. A form drawn through a
+  nesting form, or through an annotation's appearance stream, was still rewritten
+  in place for every placement, so redacting it on one page removed its content
+  from the others — with no report. Such placements are now counted and given
+  their own per-page copies (the nesting form or annotation appearance is copied
+  and repointed), so a page that did not redact the form keeps it; a placement
+  that still cannot be isolated (inherited resources) is reported through
+  `SharedFormsRedactedAcrossPages`.
+- **Redaction covers pages without `/Type /Page`** (D-526, N-9). Page objects
+  were found by scanning for `/Type /Page`, so a page whose dictionary omits that
+  required entry — which readers tolerate — was not redacted at all: its content
+  stayed visible and extractable, with no warning. Pages are now taken from the
+  same page-tree walk the renderer uses, so such a page is redacted. A page the
+  caller asked to redact that still cannot be mapped to a page object is reported
+  rather than skipped silently. New additive API:
+  `RedactionReport.PagesNotRedacted`.
+- **Redaction decodes escaped resource names** (D-525, N-10). The redactor
+  looked fonts, images, forms, ExtGStates, shadings and marked-content property
+  lists up in `/Resources` using the content stream's raw name bytes, without
+  decoding the `#XX` escapes a name may carry (ISO 32000-1 §7.3.5). A resource
+  referenced as `/T#20A` (key `T A`) or `/Im#20A` (key `Im A`) was therefore not
+  found: an escaped-named font fell back to estimated widths, mis-placing glyphs
+  so some **survived inside the box**, and an escaped-named image was not
+  recognised under the box, so the covered part leaked or the whole image was
+  dropped (losing the part outside the box). Every resource lookup now decodes
+  the name first. Names are still written through the shared writer's
+  `EncodeName` (the escapes are preserved on output).
+- **Very small reals keep full precision on save** (D-525, A-2). The fix in
+  D-523 still routed values small enough that .NET formats them with an exponent
+  (below about `1e-4`) through a six-decimal fallback, so `0.00001234` became
+  `0.000012` and `0.0000001` and `1.23e-10` collapsed to `0.0`. The exponent is
+  now expanded to plain digits with no loss. Values carrying more than about 17
+  significant digits are held as doubles by the reader, so they are written to
+  that precision (the reader never had more to preserve).
+- **Redacting a shared form no longer leaves its image recoverable** (D-524).
+  The per-page copy a shared form gets when pages redact it differently
+  (D-522 P-1) was built from the original form's resources and rewritten with
+  image blanking disabled, so a covered image was dropped from the copy's
+  content whole while its **original pixels stayed reachable** through the
+  copy's resources (extractable with any tool that walks resources), and the
+  part of a partly-covered image **outside** the box was removed with the rest.
+  Each per-page copy is now pixel-blanked like the in-place path: the covered
+  region is blanked in the copy's own image, the copy's unused images are
+  pruned so no original bytes survive, and the uncovered region is kept.
+- **Real numbers keep full precision on save** (D-523). A real was written in
+  the fewest digits that stayed within single-precision tolerance, so a
+  higher-precision value read from the source could lose a digit (e.g.
+  `58.421211` became `58.42121`). Reals are now written with full round-trip
+  precision; a value that originated in single precision still writes short (a
+  `0.1f` clip edge stays `0.1`), so no value is truncated and none is padded.
+- **Name objects escape delimiter characters** (D-523). A name whose value
+  contains `( ) < > [ ] { } / %` was written verbatim, so a value such as the
+  MIME subtype `text/plain` (used by PDF/A-3 and e-invoice attachments) became
+  the two names `/text /plain` and corrupted the surrounding dictionary. Those
+  delimiters are now `#XX`-escaped per ISO 32000-1 §7.3.5 (`/text#2Fplain`), so
+  the name reads back exactly.
+- **Saving no longer mutates the caller's trailer** (D-523). `PdfWriter.Write`
+  added its synthesized `/Size`, `/ID` and `/Info` to the trailer dictionary it
+  was given; a trailer reused for a later write then carried a dangling `/Info`
+  reference. The writer now works on its own copy.
+
+### Known limitations (#68)
+
+- A CMYK or shape-channel group allocates a full-page extra buffer; past an
+  internal size (≈8 Mpx) or nesting (4) bound it falls back **silently** to
+  ordinary RGB compositing (the rasterizer surfaces no warning, as with every
+  other raster budget).
+- **Non-separable** blend modes (Hue, Saturation, Color, Luminosity) in a CMYK
+  group are applied in RGB, because their luminosity/saturation functions are
+  not defined on subtractive CMYK — matching Poppler and MuPDF.
+- A **non-isolated** CMYK/shape group with a Normal blend stays on the RGB
+  compositing path (visually identical for source-over), and a non-isolated
+  knockout group uses the existing RGB knockout path; only non-Normal
+  non-isolated groups are treated as isolated.
+- A translucent constant-alpha **CMYK** fill keeps its native CMYK in a
+  shape-engaged group (`/AIS` or knockout); in a plain isolated CMYK group it
+  still converts to RGB for the alpha, as before.
+
+### Known limitations (JBIG2 / #22)
+
+- The ITU streams TT5, TT6 and TT8 decode best-effort (bounded recoveries,
+  warnings raised), not pixel-exact; the reference `jbig2dec` does not decode
+  them correctly either.
+- TT2 remains a documented gap: its height-class collective bitmap reports a
+  `BMSIZE` the MMR data does not satisfy, so the MMR decode fails (as it does in
+  `jbig2dec`).
+
+### Future directions (3.38.0)
+
+Pdf is 100% complete for 3.37.0; these are noted for a later release and change
+nothing now. None is a regression from 3.36.0 — each behaves exactly as 3.36.0 did:
+
+- **Display-list memory on pathological pages.** A page with millions of clip
+  regions or path operations grows the display list in proportion, as it did in
+  3.36.0. The graphics-state-depth bound (D-830) caps repeated `q` saves, but the
+  clip/path display list itself is not yet bounded; a future release may cap or
+  stream it.
+- **Balanced `q`/`Q` in text runs and SVG.** Deeply but *balanced* graphics-state
+  nesting (every `q` matched by a `Q`) is still held in full while a page's text
+  runs or SVG are built, the same as 3.36.0. The D-830 fix bounds only the
+  *unbalanced* overflow; a future release may bound the balanced depth too.
+
+---
 ## [3.36.0] - 2026-11-27
 
 ### Behaviour changes
@@ -44,6 +733,32 @@ numbered A01..ANN).
   keep a document's encryption — both passwords, no password needed — through a
   compressing rewrite; RC4 with a non-128-bit key length is refused rather than
   written weakly.
+
+- **Encryption preserved — or refused on mismatch — across page operations**
+  (D-421). The `CaptureEncryptionLock` family extends beyond the compressor: a
+  single source document's encryption can now be carried through `Merge`, the text
+  and image stampers, crop, overlay, outline and optional-content writes by
+  capturing its lock, and these writes go out unencrypted when no lock is named.
+  **Behaviour change an unrecompiled 3.36.0 binary sees:** a `Merge` of two or more
+  **separately encrypted** inputs — even with identical settings — with no explicit
+  `Encryption` and no named lock now throws `EncryptionLockMismatchException`; 3.36.0
+  merged them into one **decrypted** file (it never encrypted a merge unless
+  `options.Encryption` was given). Pass an explicit `Encryption`, name one source's
+  lock, or decrypt the inputs first; an encrypted input plus plain ones still merges,
+  decrypted. Single-source writes have no mismatch to refuse and are unchanged by
+  default. New additive API:
+  `PdfDocument.CaptureEncryptionLock()`, `SourceEncryptionLock`,
+  `EncryptionLockMismatchException`.
+
+- **Page operations report the tagged-PDF structure tree they drop** (D-421).
+  `Merge`, `Assemble`, `ExtractPages`, `SplitPages`, `ReorderPages`, `DeletePages`,
+  `RotatePages` and annotation flattening keep a document's high-value structure —
+  bookmarks, named destinations, form fields, page labels, document language and
+  title — but do not carry the tagged-PDF structure tree (`/StructTreeRoot`) through
+  the rewrite, so the output is no longer a tagged PDF. 3.36.0 dropped it silently;
+  3.37.0 reports it through the new `PdfWarningKind.StructureTreeDropped` warning, so
+  a caller reading the operation's warnings learns the structure tree is gone. The
+  drop itself is unchanged from 3.36.0 — only the warning is new.
 
 - **`TextOp.Ctm` exposes the CTM in effect at each text-showing operation**
   (D-419). Additive: no change to existing `TextOp` members or to rendered

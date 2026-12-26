@@ -126,6 +126,14 @@ PdfDictionary Trailer => _reader.Trailer
 
 Gets the raw trailer dictionary.
 
+### `CmykOutputIntentProfile`
+
+```csharp
+PdfStream? CmykOutputIntentProfile
+```
+
+Gets the ICC profile stream of the document's CMYK output intent — the first `/OutputIntents` entry whose `/DestOutputProfile` is a 4-component (CMYK) profile — or null when the document declares none (PDF 32000-1:2008 §14.11.5). Renderers convert DeviceCMYK through this profile when present (3.37.0, #61). Resolved once and cached; a missing Catalog or a non-CMYK/absent profile yields null rather than throwing.
+
 ### `Linearization`
 
 ```csharp
@@ -189,6 +197,14 @@ bool IsTagged
 ```
 
 Returns true when the document declares itself a Tagged PDF, i.e. its catalog `/MarkInfo` dictionary has `/Marked true`. PDF 32000-1:2008 §14.8 — Tagged PDF.
+
+### `IsSigned`
+
+```csharp
+bool IsSigned => HasSignature()
+```
+
+Gets a value indicating whether the document carries a digital signature: an AcroForm field whose value is a signature dictionary (a `/ByteRange`), or a catalog permissions dictionary (`/Perms`, a usage-rights or DocMDP signature). Redacting, linearizing or fully re-saving such a document renumbers its objects and invalidates the signature, so those operations fail closed unless the caller opts in (3.37.0, D-528).
 
 ### `Info`
 
@@ -255,6 +271,14 @@ bool IsRecovered => _reader.Warnings.Count > 0
 Gets a value indicating whether the document has been repaired so far. Equivalent to `Warnings` being non-empty; like it, it can become true after open, when a damaged object is first loaded.
 
 ## Methods
+
+### `Save`
+
+```csharp
+void Save(Stream output, EncryptionOptions? encryption) => Save(output, encryption, false, false)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
 
 ### `Open`
 
@@ -486,7 +510,7 @@ Captures this document's encryption as an opaque `SourceEncryptionLock` when it 
 ### `Save`
 
 ```csharp
-void Save(Stream output, EncryptionOptions? encryption = null)
+void Save(Stream output, EncryptionOptions? encryption = null, bool keepEncryption = false, bool allowSignedOverwrite = false)
 ```
 
 Re-serializes the document to `output`, optionally encrypting it. Passing `null` writes an unencrypted copy (decrypting the document when it was opened from an encrypted file); passing an `EncryptionOptions` (for example `EncryptionOptions.Aes256(string, string?)`, the recommended AES-256 / V5 / R6 scheme) writes an encrypted file. PDF 32000-1:2008 §7.6 — encryption.
@@ -495,6 +519,8 @@ Re-serializes the document to `output`, optionally encrypting it. Passing `null`
 
 - `output` — The stream the document is written to.
 - `encryption` — The encryption options, or null for no encryption.
+- `keepEncryption` — When `true` and the document was opened from an encrypted file, the saved copy keeps the source encryption (same passwords and permissions) instead of being written in the clear (3.37.0, D-421). Ignored when `encryption` is given (that encryption is applied instead) or when the document is not encrypted. A legacy RC4 key length that is not a standard 128-bit key is refused rather than re-written.
+- `allowSignedOverwrite` — When `false` (the default) and the document carries a digital signature, the save is refused with `SignedDocumentModificationException`, because a full rewrite invalidates the signature (3.37.0, D-421, IO-04). Set `true` to overwrite a signed document deliberately (for example to produce a revision whose signature no longer verifies — the signature dictionary is still written, over a byte range the rewrite has changed). <exception cref="PdfEncryptionException"> Thrown when `keepEncryption` is set but the source encryption cannot be captured, or uses a non-standard legacy RC4 key. </exception> <exception cref="SignedDocumentModificationException"> Thrown when the document is signed and `allowSignedOverwrite` is `false`. </exception>
 
 ### `Dispose`
 

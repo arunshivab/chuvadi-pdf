@@ -3,7 +3,7 @@
 // SPEC:  PDF 32000-1:2008 §8.9 — Images, §7.4.4 — FlateDecode,
 //        §7.4.8 — DCTDecode, §11.6.5.2 — Soft-mask images (SMask)
 // PHASE: Phase 2.7 — Image → PDF
-// Turns raw image bytes (JPEG, PNG, TIFF, BMP) into PDF image XObject parts.
+// Turns raw image bytes (JPEG, PNG, TIFF, BMP, GIF) into PDF image XObject parts.
 
 using System;
 using System.IO;
@@ -49,7 +49,7 @@ internal sealed class EmbeddedImage
 /// as its raw zlib IDAT stream under FlateDecode with a PNG predictor.
 /// </para>
 /// <para>
-/// Everything else — palette / grayscale / alpha / 16-bit PNG, TIFF, BMP —
+/// Everything else — palette / grayscale / alpha / 16-bit PNG, TIFF, BMP, GIF —
 /// is decoded with the Chuvadi.Pdf.Images codecs and re-embedded as
 /// Flate-compressed raw samples (DeviceRGB or DeviceGray), with the alpha
 /// channel, when present, carried as a DeviceGray soft-mask image.
@@ -57,10 +57,11 @@ internal sealed class EmbeddedImage
 /// </remarks>
 internal static class ImageEmbedder
 {
-    /// <summary>Builds the XObject parts for an encoded image (JPEG, PNG, TIFF, or BMP).</summary>
+    /// <summary>Builds the XObject parts for an encoded image (JPEG, PNG, TIFF, BMP, or GIF).</summary>
     /// <exception cref="ArgumentException">The bytes are not a recognised image format.</exception>
     /// <exception cref="ImageException">The image is malformed or uses an unsupported variant.</exception>
-    internal static EmbeddedImage Build(byte[] imageBytes)
+    internal static EmbeddedImage Build(
+        byte[] imageBytes, ImageDecodeLimits? limits = null, Action<string>? onWarning = null)
     {
         ArgumentNullException.ThrowIfNull(imageBytes);
 
@@ -70,14 +71,16 @@ internal static class ImageEmbedder
             case ImageFormat.Jpeg:
                 return BuildJpeg(imageBytes);
             case ImageFormat.Png:
-                return BuildPng(imageBytes);
+                return BuildPng(imageBytes, limits, onWarning);
             case ImageFormat.Tiff:
                 return BuildFromFrame(TiffDecoder.Decode(imageBytes)[0]);
             case ImageFormat.Bmp:
                 return BuildFromFrame(BmpDecoder.Decode(imageBytes));
+            case ImageFormat.Gif:
+                return BuildFromFrame(GifDecoder.Decode(imageBytes, limits, onWarning));
             default:
                 throw new ArgumentException(
-                    "Unsupported image format. Supported: JPEG, PNG, TIFF, BMP.",
+                    "Unsupported image format. Supported: JPEG, PNG, TIFF, BMP, GIF.",
                     nameof(imageBytes));
         }
     }
@@ -217,9 +220,20 @@ internal static class ImageEmbedder
                 return TiffDimensions(imageBytes);
             case ImageFormat.Bmp:
                 return BmpDimensions(imageBytes);
+            case ImageFormat.Gif:
+                // 3.37.0 cp5 (D-708, F-2): Sniff accepts any >=6-byte "GIF..." input,
+                // but the logical-screen size lives at bytes 6-9, so a 6-to-9-byte
+                // stub would index out of range here. A real GIF header is >=13
+                // bytes; a shorter one is truncated, not a size to read.
+                if (imageBytes.Length < 13)
+                {
+                    throw new Chuvadi.Pdf.Images.ImageException("GIF data is truncated (header is incomplete).");
+                }
+
+                return (imageBytes[6] | (imageBytes[7] << 8), imageBytes[8] | (imageBytes[9] << 8));
             default:
                 throw new ArgumentException(
-                    "Unsupported image format. Supported: JPEG, PNG, TIFF, BMP.",
+                    "Unsupported image format. Supported: JPEG, PNG, TIFF, BMP, GIF.",
                     nameof(imageBytes));
         }
     }
@@ -246,6 +260,10 @@ internal static class ImageEmbedder
         if (d.Length >= 2 && d[0] == (byte)'B' && d[1] == (byte)'M')
         {
             return ImageFormat.Bmp;
+        }
+        if (d.Length >= 6 && d[0] == (byte)'G' && d[1] == (byte)'I' && d[2] == (byte)'F')
+        {
+            return ImageFormat.Gif;
         }
         return ImageFormat.Unknown;
     }
@@ -370,7 +388,8 @@ internal static class ImageEmbedder
     private readonly record struct PngHeader(
         int Width, int Height, byte BitDepth, byte ColorType, byte Interlace);
 
-    private static EmbeddedImage BuildPng(byte[] pngBytes)
+    private static EmbeddedImage BuildPng(
+        byte[] pngBytes, ImageDecodeLimits? limits = null, Action<string>? onWarning = null)
     {
         PngHeader header = ReadPngHeader(pngBytes);
 
@@ -401,7 +420,7 @@ internal static class ImageEmbedder
 
         // Everything else — palette, grayscale, alpha, 16-bit — decodes to a
         // frame and re-embeds, carrying alpha as a soft mask.
-        return BuildFromFrame(PngDecoder.Decode(pngBytes));
+        return BuildFromFrame(PngDecoder.Decode(pngBytes, limits, onWarning));
     }
 
     private static PngHeader ReadPngHeader(byte[] bytes)
@@ -553,4 +572,7 @@ internal enum ImageFormat
 
     /// <summary>Windows Bitmap.</summary>
     Bmp = 4,
+
+    /// <summary>Graphics Interchange Format (87a/89a).</summary>
+    Gif = 5,
 }

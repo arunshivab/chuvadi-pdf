@@ -2,7 +2,7 @@
 
 **Class** in `Chuvadi.Pdf.Operations` (Operations)
 
-Accumulates several overlay operations — text stamps, page numbers, text watermarks, headers and footers — plus an optional outline, and applies them all in a single write. This avoids the repeated full-document serialization that results from chaining the standalone stamp operations, each of which writes the document on its own. Add steps in any order; call `Write(System.IO.Stream, Chuvadi.Pdf.IO.EncryptionOptions?)` once to emit the result.
+Accumulates several overlay operations — text stamps, page numbers, text watermarks, headers and footers — plus an optional outline, and applies them all in a single write. This avoids the repeated full-document serialization that results from chaining the standalone stamp operations, each of which writes the document on its own. Add steps in any order; call `Write(System.IO.Stream, Chuvadi.Pdf.IO.EncryptionOptions?, Chuvadi.Pdf.Encryption.SourceEncryptionLock?)` once to emit the result.
 
 ```csharp
 public sealed class StampPipeline
@@ -20,6 +20,14 @@ Creates a pipeline that overlays content onto `document`.
 - `fontData` — (Since 3.36.0, D-412) Bytes of a TrueType/OpenType font to use as the primary face for every mark this pipeline draws (shaped and subset-embedded), or null to use the LiPi Sans face for each script with a Noto Emoji fallback. A header/footer added with its own `HeaderFooterOptions.FontData` overrides this for that band.
 
 ## Methods
+
+### `Write`
+
+```csharp
+void Write(Stream output, EncryptionOptions? encryption) => Write(output, encryption, null)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
 
 ### `AddTextStamp`
 
@@ -113,7 +121,7 @@ Adds a document outline (bookmarks) that is folded into the single write.
 ### `Write`
 
 ```csharp
-void Write(Stream output, EncryptionOptions? encryption = null)
+void Write(Stream output, EncryptionOptions? encryption = null, SourceEncryptionLock? preserveEncryption = null)
 ```
 
 Writes the stamped document to `output` in a single pass.
@@ -122,6 +130,7 @@ Writes the stamped document to `output` in a single pass.
 
 - `output` — The stream to write to.
 - `encryption` — The encryption options, or null for no encryption.
+- `preserveEncryption` — A lock captured from an encrypted source (`PdfDocument.CaptureEncryptionLock`) to keep its encryption on the output (3.37.0, D-421); null writes the output unencrypted, as before. Mutually exclusive with `encryption`.
 
 ---
 
