@@ -898,10 +898,10 @@ public static class Redactor
                 PagesNotRedacted = pagesNotRedacted,
                 SignaturesInvalidated = signaturesInvalidated,
             };
-        // D-530: redaction owns its signature check (it must detect late, just
-        // before PdfWriter.Write, so resolving the AcroForm fields does not
-        // perturb the catalog-removal report — see the block above). It therefore
-        // opts out of the shared PdfWriteGuard signature check.
+            // D-530: redaction owns its signature check (it must detect late, just
+            // before PdfWriter.Write, so resolving the AcroForm fields does not
+            // perturb the catalog-removal report — see the block above). It therefore
+            // opts out of the shared PdfWriteGuard signature check.
         }, checkSignatures: false);
     }
 

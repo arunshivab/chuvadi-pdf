@@ -203,9 +203,9 @@ internal sealed class Shrinker
     private bool DropArrayElements(ObjectGraph graph, PdfObjectId id)
     {
         bool changed = false;
-        if (graph.Objects[id] is PdfArray)
+        if (graph.Objects[id] is PdfArray array)
         {
-            for (int i = ((PdfArray)graph.Objects[id]).Count - 1; i >= 0; i--)
+            for (int i = array.Count - 1; i >= 0; i--)
             {
                 PdfArray current = (PdfArray)graph.Objects[id];
                 if (i < current.Count)

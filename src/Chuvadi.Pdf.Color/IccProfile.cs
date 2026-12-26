@@ -773,40 +773,40 @@ public sealed class IccProfile
             case 0:
                 return Math.Pow(v, g);
             case 1:
-            {
-                double a = ReadS15Fixed16(_data, p + 4);
-                double bb = ReadS15Fixed16(_data, p + 8);
-                return v >= -bb / a ? Math.Pow((a * v) + bb, g) : 0.0;
-            }
+                {
+                    double a = ReadS15Fixed16(_data, p + 4);
+                    double bb = ReadS15Fixed16(_data, p + 8);
+                    return v >= -bb / a ? Math.Pow((a * v) + bb, g) : 0.0;
+                }
 
             case 2:
-            {
-                double a = ReadS15Fixed16(_data, p + 4);
-                double bb = ReadS15Fixed16(_data, p + 8);
-                double c = ReadS15Fixed16(_data, p + 12);
-                return v >= -bb / a ? Math.Pow((a * v) + bb, g) + c : c;
-            }
+                {
+                    double a = ReadS15Fixed16(_data, p + 4);
+                    double bb = ReadS15Fixed16(_data, p + 8);
+                    double c = ReadS15Fixed16(_data, p + 12);
+                    return v >= -bb / a ? Math.Pow((a * v) + bb, g) + c : c;
+                }
 
             case 3:
-            {
-                double a = ReadS15Fixed16(_data, p + 4);
-                double bb = ReadS15Fixed16(_data, p + 8);
-                double c = ReadS15Fixed16(_data, p + 12);
-                double d = ReadS15Fixed16(_data, p + 16);
-                return v >= d ? Math.Pow((a * v) + bb, g) : c * v;
-            }
+                {
+                    double a = ReadS15Fixed16(_data, p + 4);
+                    double bb = ReadS15Fixed16(_data, p + 8);
+                    double c = ReadS15Fixed16(_data, p + 12);
+                    double d = ReadS15Fixed16(_data, p + 16);
+                    return v >= d ? Math.Pow((a * v) + bb, g) : c * v;
+                }
 
             case 4:
-            {
-                // Y = (a*X + b)^g + e  for X >= d;  Y = c*X + f  for X < d.
-                double a = ReadS15Fixed16(_data, p + 4);
-                double bb = ReadS15Fixed16(_data, p + 8);
-                double c = ReadS15Fixed16(_data, p + 12);
-                double d = ReadS15Fixed16(_data, p + 16);
-                double e = ReadS15Fixed16(_data, p + 20);
-                double f = ReadS15Fixed16(_data, p + 24);
-                return v >= d ? Math.Pow((a * v) + bb, g) + e : (c * v) + f;
-            }
+                {
+                    // Y = (a*X + b)^g + e  for X >= d;  Y = c*X + f  for X < d.
+                    double a = ReadS15Fixed16(_data, p + 4);
+                    double bb = ReadS15Fixed16(_data, p + 8);
+                    double c = ReadS15Fixed16(_data, p + 12);
+                    double d = ReadS15Fixed16(_data, p + 16);
+                    double e = ReadS15Fixed16(_data, p + 20);
+                    double f = ReadS15Fixed16(_data, p + 24);
+                    return v >= d ? Math.Pow((a * v) + bb, g) + e : (c * v) + f;
+                }
 
             default:
                 return v;

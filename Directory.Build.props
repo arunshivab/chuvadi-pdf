@@ -98,6 +98,17 @@
   <PropertyGroup Condition="$([MSBuild]::MakeRelative('$(MSBuildThisFileDirectory)', '$(MSBuildProjectDirectory)').Replace('\', '/').StartsWith('src/'))">
     <EnablePackageValidation>true</EnablePackageValidation>
     <PackageValidationBaselinePath Condition="'$(ChuvadiBaselineDir)' != '' and '$(ChuvadiBaselineVersion)' != '' and '$(ChuvadiBrandNewPackage)' != 'true'">$([System.IO.Path]::Combine('$(ChuvadiBaselineDir)', '$(MSBuildProjectName).$(ChuvadiBaselineVersion).nupkg'))</PackageValidationBaselinePath>
+    <!-- D-934: when NO baseline is configured (the CI "Pack Verify" job packs
+         without one, because the previous release is not on a feed CI can reach),
+         the baseline suppressions in a package's CompatibilitySuppressions.xml —
+         e.g. the D-448 ICC namespace move in Chuvadi.Pdf.Color — match nothing,
+         and APICompat fails the pack as "unnecessary suppressions found". Permit
+         unnecessary suppressions ONLY in that no-baseline case; the baselined
+         release pack (build\pack.ps1, which sets the two properties above) keeps
+         the strict check, and there the suppressions are genuinely used. This
+         does not weaken the real release gate; it only stops the baseline-less CI
+         pack from rejecting suppressions it cannot evaluate. -->
+    <ApiCompatPermitUnnecessarySuppressions Condition="'$(PackageValidationBaselinePath)' == ''">true</ApiCompatPermitUnnecessarySuppressions>
   </PropertyGroup>
 
   <!-- Version: controlled by build, not hardcoded here.

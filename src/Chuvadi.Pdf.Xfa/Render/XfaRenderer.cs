@@ -130,13 +130,13 @@ public static class XfaRenderer
             byte[] bytes = builder.ToByteArray();
             output.Write(bytes, 0, bytes.Length);
             return true;
-        // D-530: XFA rendering builds a brand-new static PDF (PdfDocumentBuilder
-        // above) from the source's XFA template and data; the signed source is
-        // read-only and is never rewritten, and the rendered output never carries
-        // the source's signature. So there is no signature to invalidate, and the
-        // shared signature guard is skipped. (Scope note for Arun: confirm this —
-        // XFA render is a derive-new-document path, like rasterizing a page, not a
-        // rewrite of the signed file.)
+            // D-530: XFA rendering builds a brand-new static PDF (PdfDocumentBuilder
+            // above) from the source's XFA template and data; the signed source is
+            // read-only and is never rewritten, and the rendered output never carries
+            // the source's signature. So there is no signature to invalidate, and the
+            // shared signature guard is skipped. (Scope note for Arun: confirm this —
+            // XFA render is a derive-new-document path, like rasterizing a page, not a
+            // rewrite of the signed file.)
         }, passThrough: ex => ex is XfaRenderException or XfaScriptException, checkSignatures: false);
     }
 
