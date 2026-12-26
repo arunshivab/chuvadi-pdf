@@ -28,7 +28,7 @@ public enum HeaderFooterAlignment
 }
 
 /// <summary>
-/// One header/footer segment exactly as <see cref="HeaderFooter.Apply"/> draws
+/// One header/footer segment exactly as <see cref="HeaderFooter.Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, Chuvadi.Pdf.Operations.HeaderFooterOptions)"/> draws
 /// it on a page: token-substituted text plus placement in PDF page
 /// coordinates (origin bottom-left, points). Produced by
 /// <see cref="HeaderFooter.ResolveSegments"/>.

@@ -237,6 +237,16 @@ public sealed class PdfObjectStore : IPdfObjectResolver
         return Resolve(value) as T;
     }
 
-    /// <summary>Gets all indirect objects currently in the store.</summary>
+    /// <summary>
+    /// Gets the indirect objects ALREADY LOADED into the store — not the file's
+    /// objects. The store loads lazily (see the type remarks), so on a
+    /// freshly opened document this is almost empty and grows only as objects
+    /// are resolved. It never includes object-stream-compressed objects or the
+    /// objects of earlier incremental revisions that nothing has resolved yet.
+    /// To enumerate everything a file holds, walk the xref
+    /// (<see cref="Chuvadi.Pdf.Objects.XrefTable"/>) and resolve each entry by id,
+    /// or walk the document's pages/resources; do not treat this set as the
+    /// whole file (D-504). A public file-wide enumerator is planned for a future release.
+    /// </summary>
     public IEnumerable<PdfIndirectObject> Objects => _objects.Values;
 }

@@ -43,10 +43,8 @@ US Social Security Number. Matches the conventional XXX-XX-XXXX format.
 ### `UsPhone`
 
 ```csharp
-const string UsPhone = @"\b(?:\(\d{3}\)\s?|\d{3}[-.])\d{3}[-.]\d{4}\b"
+const string UsPhone = @"(?:(?<!\d)\(\d{3}\)[\s.]?|\b\d{3}[-.])\d{3}[-.]\d{4}\b"
 ```
-
-US phone number. Matches (XXX) XXX-XXXX, XXX-XXX-XXXX, and XXX.XXX.XXXX.
 
 ### `Email`
 

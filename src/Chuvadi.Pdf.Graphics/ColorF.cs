@@ -157,6 +157,35 @@ public readonly struct ColorF : IEquatable<ColorF>
     }
 
     /// <summary>
+    /// Converts this colour to DeviceCMYK. A CMYK colour is returned unchanged;
+    /// Gray and RGB go through <see cref="ToRgb"/> then the standard
+    /// undercolour-removal inverse of the RGB formula used by <see cref="ToRgb"/>
+    /// (K = 1 − max(R,G,B); C = (1−R−K)/(1−K), and likewise M, Y). This is the
+    /// inverse used when a non-CMYK colour is painted into a CMYK transparency
+    /// group (PDF 32000-1:2008 §10.3, §11.4.7). Since 3.37.0 (#68).
+    /// </summary>
+    public ColorF ToCmyk()
+    {
+        if (Space == ColorSpace.Cmyk)
+        {
+            return this;
+        }
+
+        ColorF rgb = ToRgb();
+        float k = 1f - Math.Max(rgb.R, Math.Max(rgb.G, rgb.B));
+        if (k >= 1f)
+        {
+            return FromCmyk(0f, 0f, 0f, 1f);
+        }
+
+        float inv = 1f / (1f - k);
+        float c = (1f - rgb.R - k) * inv;
+        float m = (1f - rgb.G - k) * inv;
+        float y = (1f - rgb.B - k) * inv;
+        return FromCmyk(c, m, y, k);
+    }
+
+    /// <summary>
     /// Returns this colour as a packed ARGB 32-bit integer (sRGB).
     /// Alpha in bits 31-24, Red in 23-16, Green in 15-8, Blue in 7-0.
     /// </summary>

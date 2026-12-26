@@ -27,6 +27,10 @@ namespace Chuvadi.Pdf.Operations;
 /// </summary>
 public static class HeaderFooter
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Apply(Stream output, PdfDocument document, HeaderFooterOptions options) => Apply(output, document, options, false);
+
     /// <summary>
     /// Applies a header and/or footer to <paramref name="document"/>.
     /// </summary>
@@ -36,7 +40,8 @@ public static class HeaderFooter
     /// <exception cref="ArgumentNullException">
     /// Thrown when any argument is null.
     /// </exception>
-    public static void Apply(Stream output, PdfDocument document, HeaderFooterOptions options)
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
+    public static void Apply(Stream output, PdfDocument document, HeaderFooterOptions options, bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "stamped", () =>
         {
@@ -56,15 +61,15 @@ public static class HeaderFooter
             }
 
             ApplyWithReflow(output, document, options, targets, total);
-        });
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     /// <summary>
-    /// Resolves exactly what <see cref="Apply"/> would draw on one page — each
+    /// Resolves exactly what <see cref="Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, Chuvadi.Pdf.Operations.HeaderFooterOptions)"/> would draw on one page — each
     /// non-empty header/footer segment with its token-substituted text and its
     /// placement — without writing a document. A live preview built from these
     /// segments matches the output byte-for-byte in text and position, because
-    /// <see cref="Apply"/> draws from the same computation.
+    /// <see cref="Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, Chuvadi.Pdf.Operations.HeaderFooterOptions)"/> draws from the same computation.
     /// </summary>
     /// <param name="document">The document the options will be applied to.</param>
     /// <param name="pageIndex">Zero-based page to resolve.</param>
@@ -105,7 +110,7 @@ public static class HeaderFooter
 
     /// <summary>
     /// Substitutes header/footer tokens in a single template for one page,
-    /// using the same context <see cref="Apply"/> builds (1-based page number,
+    /// using the same context <see cref="Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, Chuvadi.Pdf.Operations.HeaderFooterOptions)"/> builds (1-based page number,
     /// total pages, <see cref="HeaderFooterOptions.FilePath"/> and
     /// <see cref="HeaderFooterOptions.Timestamp"/>).
     /// </summary>
@@ -165,7 +170,7 @@ public static class HeaderFooter
             writer.AddOverlay(pageIndex, bytes);
         }
 
-        writer.Write(output);
+        writer.Write(output, null, options.PreserveEncryption);
     }
 
     // Reserve-and-scale (and scale-if-intruding): shrink content to free bands,
@@ -262,7 +267,7 @@ public static class HeaderFooter
                 pageIndex, contentTransform, options.Background, backgroundBands, overlays);
         }
 
-        editor.Write(output);
+        editor.Write(output, options.PreserveEncryption);
     }
 
     // Builds the text-show fragment for header and footer segments on one page.

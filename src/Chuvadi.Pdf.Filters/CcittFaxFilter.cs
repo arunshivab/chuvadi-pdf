@@ -69,6 +69,70 @@ public sealed class CcittFaxFilter : IStreamFilter
             "CCITTFaxDecode encoding is not supported; write bilevel images with FlateDecode instead.");
     }
 
+    /// <summary>
+    /// Decodes a Group 4 (T.6 / MMR) bilevel bitmap of the given dimensions and
+    /// returns it as packed one-bit-per-pixel rows (most significant bit first,
+    /// stride <c>(columns + 7) / 8</c>) with <c>1 = black</c>. This is the shared
+    /// G4 decoder reused by the JBIG2 generic-region and symbol-dictionary
+    /// collective-bitmap MMR paths (ITU-T T.88 §6.2.6 and §6.5.9); JBIG2 MMR is
+    /// pure two-dimensional coding with no EOL/fill and foreground = 1.
+    /// </summary>
+    /// <param name="mmrData">The MMR-coded bytes (the decoder reads from offset 0).</param>
+    /// <param name="columns">The bitmap width in pixels.</param>
+    /// <param name="rows">The bitmap height in pixels.</param>
+    /// <returns>The decoded bitmap as packed 1-bpp rows, 1 = black.</returns>
+    internal static byte[] DecodeMmr(byte[] mmrData, int columns, int rows)
+    {
+        ArgumentNullException.ThrowIfNull(mmrData);
+
+        Decoder decoder = new Decoder(mmrData, columns, -1, rows, blackIs1: true, byteAlign: false);
+        using MemoryStream output = new MemoryStream();
+        decoder.DecodeTo(output);
+        return output.ToArray();
+    }
+
+    /// <summary>
+    /// Decodes <paramref name="planeCount"/> consecutive T.6 (MMR) bitplanes of the same
+    /// <paramref name="columns"/>×<paramref name="rows"/> size from one continuous stream,
+    /// returning each as packed one-bit-per-pixel rows (most significant bit first, stride
+    /// <c>(columns + 7) / 8</c>, <c>1 = black</c>), in the order they appear. This is the
+    /// JBIG2 grayscale-image path (ITU-T T.88 Annex C.5): each plane is coded by the generic
+    /// region procedure with MMR = 1, and because the per-plane byte count is not known in
+    /// advance the planes are separated by an EOFB and each begins and ends on a byte
+    /// boundary (§6.2.6). The planes returned are the raw Gray-coded bitplanes; the caller
+    /// combines them (Gray-to-binary).
+    /// </summary>
+    /// <param name="data">The buffer holding the planes.</param>
+    /// <param name="start">Offset of the first plane.</param>
+    /// <param name="end">Exclusive end offset of the plane data.</param>
+    /// <param name="columns">Each plane's width in pixels.</param>
+    /// <param name="rows">Each plane's height in pixels.</param>
+    /// <param name="planeCount">The number of bitplanes to decode.</param>
+    /// <returns>The decoded bitplanes, in stream order, as packed 1-bpp rows.</returns>
+    internal static IReadOnlyList<byte[]> DecodeMmrPlanes(
+        byte[] data, int start, int end, int columns, int rows, int planeCount)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+
+        byte[] slice = new byte[end - start];
+        Array.Copy(data, start, slice, 0, slice.Length);
+
+        Decoder decoder = new Decoder(slice, columns, -1, rows, blackIs1: true, byteAlign: false);
+        List<byte[]> planes = new List<byte[]>(planeCount);
+        for (int p = 0; p < planeCount; p++)
+        {
+            using MemoryStream output = new MemoryStream();
+            decoder.DecodeTo(output);
+            planes.Add(output.ToArray());
+            if (p < planeCount - 1)
+            {
+                decoder.SkipAfterPlane();
+            }
+        }
+
+        return planes;
+    }
+
     // ── Decoder ───────────────────────────────────────────────────────────
 
     private sealed class Decoder
@@ -184,6 +248,25 @@ public sealed class CcittFaxFilter : IStreamFilter
             {
                 throw new FilterException("CCITTFaxDecode: no rows could be decoded.");
             }
+        }
+
+        // Advances past one grayscale bitplane's trailing framing to the next plane.
+        // After a plane's rows are decoded the stream carries an EOFB (two EOLs — present
+        // because the per-plane byte count is not known in grayscale coding, §6.2.6); it is
+        // consumed when present and the position is then aligned to the next byte boundary,
+        // where the following plane begins.
+        internal void SkipAfterPlane()
+        {
+            if (PeekEol())
+            {
+                ConsumeEol();
+                if (PeekEol())
+                {
+                    ConsumeEol();
+                }
+            }
+
+            AlignToByte();
         }
 
         // ── Row decoding ──────────────────────────────────────────────────

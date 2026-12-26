@@ -54,7 +54,13 @@ public sealed class FallbackWarningTests
         w.Kind.Should().Be(PdfWarningKind.FontSubstituted);
         w.PageNumber.Should().Be(1);
         w.Subject.Should().Be("font /F1");
-        w.Reason.Should().Contain("substitute");
+
+        // H-11 (D-490): the warning no longer claims the text is definitely drawn
+        // with a substitute (SubstituteFor returns null for a non-standard-14
+        // BaseFont like /Broken, so nothing is drawn); it reports the unreadable
+        // program and that a fallback is used only where one exists.
+        w.Reason.Should().Contain("could not be read");
+        w.Reason.Should().Contain("fallback");
     }
 
     [Fact]

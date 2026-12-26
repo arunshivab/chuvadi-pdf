@@ -112,6 +112,12 @@ public sealed class SvgRenderer
         new(ReferenceEqualityComparer.Instance);
     private int _maskSeq;
 
+    // N-3 (D-495): per-BaseFont glyph-outline renderers (null when the font has no
+    // sfnt program), for drawing glyphs that map to no Unicode.
+    private Dictionary<string, Chuvadi.Pdf.Fonts.Rendering.FontRenderer?> _glyphRenderers =
+        new(StringComparer.Ordinal);
+    private bool _unmappedGlyphWarned;
+
     // v2.1.2 snap-tolerance parameters.
     private const double KerningGapMinFraction = 0.2;
     private const double KerningGapMaxFactor = 2.0;
@@ -171,12 +177,12 @@ public sealed class SvgRenderer
 
         // 3.36.0 (D-410 A): SVG rendering honours the document's PdfLimits
         // (the safe defaults when none were set), like the raster renderer.
-        using Chuvadi.Pdf.Primitives.PdfWorkScope scope = Chuvadi.Pdf.Primitives.PdfWorkScope.Enter(document.Objects.Limits);
+        using Chuvadi.Pdf.Primitives.PdfWorkScope scope = Chuvadi.Pdf.Primitives.PdfWorkScope.Enter(document.Objects.Limits, onWarning: document.Objects.OnWarning);
 
         OptionalContentVisibility visibility = _opts.IgnoreOptionalContent
             ? OptionalContentVisibility.AllVisible
             : PageVisibility(document.Pages[pageIndex], _opts.AnnotationMode).WithOverrides(_opts.LayerVisibility).WithOverridesById(_opts.LayerVisibilityById);
-        PageDisplayList list = DisplayListBuilder.Build(document, pageIndex, visibility, _opts.AnnotationMode);
+        PageDisplayList list = DisplayListBuilder.Build(document, pageIndex, visibility, _opts.AnnotationMode, flattenTransforms: false, warnOnGraphicsStateDepth: true, viewerStyleStreamJoin: _opts.ViewerStyleStreamJoin);
 
         if (_opts.MaxVectorOps > 0
             && _opts.DensityFallback == SvgDensityFallback.Rasterize
@@ -264,6 +270,11 @@ public sealed class SvgRenderer
         // order clean.
         Dictionary<string, string> familyByBaseFont = BuildFontRegistry(list, w, resolver);
 
+        // N-3 (D-495): per-font glyph-outline renderers, so a glyph that maps to
+        // no Unicode is drawn as its outline (like the raster sink) instead of a
+        // replacement character.
+        _glyphRenderers = BuildGlyphRenderers(list, resolver);
+
         // 3.31.2: translate by the box's lower-left corner (all zeros when the
         // list was not built from a page, which changes nothing). 3.32.0 (P2):
         // the box is the display box, the CropBox by default.
@@ -316,7 +327,7 @@ public sealed class SvgRenderer
         int count = 0;
         foreach (RenderOp op in list)
         {
-            if (op is PathOp || op is ShadingOp { IsExpressible: true })
+            if (op is PathOp || op is ShadingOp { IsExpressible: true } || op is ShadingOp { MeshTriangles: not null })
             {
                 count++;
             }
@@ -340,6 +351,7 @@ public sealed class SvgRenderer
                 LayerVisibilityById = _opts.LayerVisibilityById,
                 DisplayBox = _opts.DisplayBox,
                 AnnotationMode = _opts.AnnotationMode,
+                CmykOutputIntent = Chuvadi.Pdf.Content.OutputIntentCmyk.Resolve(document.CmykOutputIntentProfile, document.Objects),
             });
         byte[] png = rasterizer.RasterizeToPng(document.Pages[pageIndex]);
         string dataUrl = "data:image/png;base64," + Convert.ToBase64String(png);
@@ -498,8 +510,23 @@ public sealed class SvgRenderer
                         w.CloseGroup();
                     }
                     break;
+                case ShadingOp { MeshTriangles: not null } mesh:
+                    // 3.37.0 (SH-A): a mesh shading (types 4 to 7) tessellated to
+                    // page-space triangles is drawn as flat-filled polygons.
+                    FlushPendingFillRect(ref pendingFillRect, w);
+                    FlushPendingPathBatch(ref pendingBatch, w);
+                    int wrapMesh = OpenOpWrappers(mesh, w, familyByBaseFont, resolver);
+                    EmitMeshShading(mesh, w);
+                    CloseWrappers(w, wrapMesh);
+                    break;
                 case ShadingOp { IsExpressible: false }:
-                    // 3.31: shadings the list cannot express are for printers; SVG skips them as before.
+                    // 3.31: a shading the list cannot express as SVG stops — a
+                    // function-based (type 1) shading, or a mesh (types 4 to 7)
+                    // that could not be tessellated. It is carried for printers,
+                    // not drawn here. Not a silent drop: DisplayListBuilder.
+                    // EmitShadingOp already reports ShadingSkipped (with the
+                    // shading's object ref) when it marks an op inexpressible,
+                    // so warning again here would duplicate it (D-488 audit).
                     break;
                 case ShadingOp sh:
                     FlushPendingFillRect(ref pendingFillRect, w);
@@ -700,6 +727,28 @@ public sealed class SvgRenderer
         w.EmitPath(rect, "url(#" + id + ")", null, 0, extraAttrs: opacity);
     }
 
+    // 3.37.0 (SH-A): draws a tessellated mesh shading (types 4 to 7) as one flat
+    // filled polygon per triangle, in page space within the current page-flip and
+    // clip groups — the same space the gradient ops use. A dense tessellation reads
+    // as a smooth fill; SVG has no Gouraud triangle primitive.
+    private void EmitMeshShading(ShadingOp s, SvgWriter w)
+    {
+        if (s.MeshTriangles is not { Count: > 0 } triangles)
+        {
+            return;
+        }
+
+        string? opacity = s.Opacity < 1.0 ? "fill-opacity=\"" + FormatOpacity(s.Opacity) + "\"" : null;
+        foreach (MeshTriangle t in triangles)
+        {
+            string d = string.Format(
+                CultureInfo.InvariantCulture,
+                "M {0} {1} L {2} {3} L {4} {5} Z",
+                Num(t.Ax), Num(t.Ay), Num(t.Bx), Num(t.By), Num(t.Cx), Num(t.Cy));
+            w.EmitPath(d, RgbHex(t.R, t.G, t.B), null, 0, extraAttrs: opacity);
+        }
+    }
+
     // Half the side of the square a shading fills in a nested list, in that
     // list's units (3.34.0, #41).
     private const double NestedShadingReach = 20000;
@@ -770,6 +819,118 @@ public sealed class SvgRenderer
             }
         }
         return familyByBaseFont;
+    }
+
+    // N-3 (D-495): builds a glyph-outline renderer per BaseFont from the embedded
+    // sfnt program (null when the font has no usable program), so a glyph with no
+    // Unicode mapping can be drawn by its outline, as the raster sink does.
+    private static Dictionary<string, Chuvadi.Pdf.Fonts.Rendering.FontRenderer?> BuildGlyphRenderers(
+        PageDisplayList list, IPdfObjectResolver? resolver)
+    {
+        Dictionary<string, Chuvadi.Pdf.Fonts.Rendering.FontRenderer?> byBaseFont = new(StringComparer.Ordinal);
+        if (resolver is null)
+        {
+            return byBaseFont;
+        }
+
+        foreach (KeyValuePair<string, PdfDictionary> kv in list.FontDictsByKey)
+        {
+            string baseFont = ExtractBaseFontName(kv.Value);
+            if (byBaseFont.ContainsKey(baseFont))
+            {
+                continue;
+            }
+
+            Chuvadi.Pdf.Fonts.Rendering.FontRenderer? renderer = null;
+            byte[]? program = FontEmbedder.TryGetSfntProgram(kv.Value, resolver);
+            if (program is not null)
+            {
+                try
+                {
+                    renderer = new Chuvadi.Pdf.Fonts.Rendering.FontRenderer(program);
+                }
+                catch (Exception abortCheck) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(abortCheck))
+                {
+                    renderer = null;
+                }
+            }
+
+            byBaseFont[baseFont] = renderer;
+        }
+
+        return byBaseFont;
+    }
+
+    // N-3 (D-495): emits each unmapped glyph as an SVG <path> of its outline, in
+    // the page-flip group's space (like a vector fill), using the same text
+    // transform so it lands where the <text> run would place it. The outline is
+    // in font em units (Y up); SVG text space is Y down, so Y is negated before
+    // the shared text transform (which carries the page flip and Tz scaling).
+    private void EmitGlyphOutlines(
+        System.Collections.Generic.List<DisplayListGlyph> glyphs,
+        Chuvadi.Pdf.Fonts.Rendering.FontRenderer renderer,
+        AffineMatrix combined, double th, double fontSize, string fill, SvgWriter w)
+    {
+        double safeTh = th != 0 && double.IsFinite(th) ? th : 1.0;
+        foreach (DisplayListGlyph g in glyphs)
+        {
+            Chuvadi.Pdf.Fonts.Rendering.GlyphOutline outline;
+            try
+            {
+                outline = renderer.GetGlyphOutline(g.GlyphId);
+            }
+            catch (Exception abortCheck) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(abortCheck))
+            {
+                continue;
+            }
+
+            if (outline.IsEmpty)
+            {
+                continue;
+            }
+
+            Chuvadi.Pdf.Graphics.Path scaled = outline.Scale(Math.Abs(fontSize)).Outline;
+            PathGeometry geom = GlyphOutlineToPageSpace(scaled, g.X / safeTh, combined);
+            if (geom.Segments.Count == 0)
+            {
+                continue;
+            }
+
+            w.EmitPath(PathToSvg(geom, _opts.Precision), fill, null, 0, "nonzero", null);
+        }
+    }
+
+    private static PathGeometry GlyphOutlineToPageSpace(
+        Chuvadi.Pdf.Graphics.Path path, double localX, AffineMatrix combined)
+    {
+        PathGeometry geom = new PathGeometry();
+        foreach (Chuvadi.Pdf.Graphics.PathSegment seg in path.Segments)
+        {
+            switch (seg.Kind)
+            {
+                case Chuvadi.Pdf.Graphics.PathSegmentKind.MoveTo:
+                    (double mx, double my) = combined.Apply(localX + seg.P0.X, -seg.P0.Y);
+                    geom.MoveTo(mx, my);
+                    break;
+                case Chuvadi.Pdf.Graphics.PathSegmentKind.LineTo:
+                    (double lx, double ly) = combined.Apply(localX + seg.P0.X, -seg.P0.Y);
+                    geom.LineTo(lx, ly);
+                    break;
+                case Chuvadi.Pdf.Graphics.PathSegmentKind.CubicBezierTo:
+                    (double c1x, double c1y) = combined.Apply(localX + seg.P0.X, -seg.P0.Y);
+                    (double c2x, double c2y) = combined.Apply(localX + seg.P1.X, -seg.P1.Y);
+                    (double ex, double ey) = combined.Apply(localX + seg.P2.X, -seg.P2.Y);
+                    geom.CubicTo(c1x, c1y, c2x, c2y, ex, ey);
+                    break;
+                case Chuvadi.Pdf.Graphics.PathSegmentKind.ClosePath:
+                    geom.Close();
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        return geom;
     }
 
     /// <summary>
@@ -1220,18 +1381,45 @@ public sealed class SvgRenderer
         StringBuilder sb = new();
         List<double> xPositions = new(op.Glyphs.Count);
         bool positionable = true;
+
+        // N-3 (D-495): a glyph that maps to no Unicode is drawn by its OUTLINE
+        // (like the raster sink), not as a replacement character. Collect those
+        // for <path> emission and keep them out of the <text> run. When the font
+        // has no outline program, warn once rather than draw a "�".
+        Chuvadi.Pdf.Fonts.Rendering.FontRenderer? glyphRenderer =
+            _glyphRenderers.TryGetValue(op.BaseFont, out Chuvadi.Pdf.Fonts.Rendering.FontRenderer? r) ? r : null;
+        List<DisplayListGlyph> outlineGlyphs = new();
         foreach (DisplayListGlyph g in op.Glyphs)
         {
-            if (g.Unicode.Length == 0) { continue; }
-            sb.Append(g.Unicode);
-            for (int k = 0; k < g.Unicode.Length; k++)
+            if (g.Unicode.Length == 0)
             {
-                if (char.IsSurrogate(g.Unicode[k])) { positionable = false; }
-                xPositions.Add(g.X + (g.Advance * k / g.Unicode.Length));
+                if (glyphRenderer is not null)
+                {
+                    outlineGlyphs.Add(g);
+                }
+                else if (!_unmappedGlyphWarned)
+                {
+                    _unmappedGlyphWarned = true;
+                    Chuvadi.Pdf.Primitives.PdfWorkScope.ReportWarning(new Chuvadi.Pdf.Primitives.PdfWarning(
+                        Chuvadi.Pdf.Primitives.PdfWarningKind.FontSubstituted,
+                        null,
+                        "SVG renderer",
+                        "a glyph has no Unicode mapping and the font has no outline program to draw it; it is not shown."));
+                }
+
+                continue;
+            }
+
+            string glyphText = g.Unicode;
+            sb.Append(glyphText);
+            for (int k = 0; k < glyphText.Length; k++)
+            {
+                if (char.IsSurrogate(glyphText[k])) { positionable = false; }
+                xPositions.Add(g.X + (g.Advance * k / glyphText.Length));
             }
         }
         string text = sb.ToString();
-        if (text.Length == 0) { return; }
+        if (text.Length == 0 && outlineGlyphs.Count == 0) { return; }
 
         double opOriginX = op.Transform.E;
         double opLineY = op.Transform.F;
@@ -1293,6 +1481,21 @@ public sealed class SvgRenderer
         }
 
         AffineMatrix combined = localFlip.Multiply(new AffineMatrix(th, 0, 0, 1, 0, 0)).Multiply(shifted);
+
+        // A negative font size (text flipped vertically through its matrix, as a
+        // page pre-flipped to cancel its /Rotate does) cannot be expressed as an
+        // SVG font-size, which must be non-negative — a negative value renders
+        // unreliably (clamped or mirrored) across engines. Emit the magnitude and
+        // fold the vertical flip into the element transform, which is identical
+        // geometry for a correct renderer and leaves ordinary positive-size text
+        // untouched. (D-453 / #70 R-A.)
+        double emittedFontSize = op.FontSize;
+        if (op.FontSize < 0)
+        {
+            combined = combined.Multiply(new AffineMatrix(1, 0, 0, -1, 0, 0));
+            emittedFontSize = -op.FontSize;
+        }
+
         string transform = combined.ToSvgMatrix();
         string family = ResolveFamily(op.BaseFont, familyByBaseFont);
 
@@ -1337,15 +1540,23 @@ public sealed class SvgRenderer
         // wrong), so anchoring the run once and letting the browser advance
         // put text off its real position and out of line with search
         // highlights and selection.
-        if (positionable && xPositions.Count == text.Length)
+        if (text.Length > 0 && positionable && xPositions.Count == text.Length)
         {
-            w.EmitText(text, xPositions, 0, family, op.FontSize, fill, transform,
+            w.EmitText(text, xPositions, 0, family, emittedFontSize, fill, transform,
                 fontWeight: fontWeight, fontStyle: fontStyle, extraAttrs: textExtra);
         }
-        else
+        else if (text.Length > 0)
         {
-            w.EmitText(text, 0, 0, family, op.FontSize, fill, transform,
+            w.EmitText(text, 0, 0, family, emittedFontSize, fill, transform,
                 fontWeight: fontWeight, fontStyle: fontStyle, extraAttrs: textExtra);
+        }
+
+        // N-3 (D-495): draw the unmapped glyphs as outline <path>s in the same
+        // transformed frame as the text run.
+        if (outlineGlyphs.Count > 0 && glyphRenderer is not null)
+        {
+            string glyphFill = fills ? SrgbCss(op.FillColor) : "none";
+            EmitGlyphOutlines(outlineGlyphs, glyphRenderer, combined, th, emittedFontSize, glyphFill, w);
         }
 
         double runLength = 0;
@@ -1360,8 +1571,18 @@ public sealed class SvgRenderer
 
     private void EmitImage(ImageOp op, SvgWriter w)
     {
-        string? dataUrl = ImageEncoder.BuildDataUrl(op);
-        if (dataUrl is null) { return; }
+        string? dataUrl = ImageEncoder.BuildDataUrl(op, out string? skipReason);
+        if (dataUrl is null)
+        {
+            // Never drop an image silently: surface why it is not in the SVG so
+            // the caller's OnWarning sees it (the raster route gives the reason).
+            Chuvadi.Pdf.Primitives.PdfWorkScope.ReportWarning(new Chuvadi.Pdf.Primitives.PdfWarning(
+                Chuvadi.Pdf.Primitives.PdfWarningKind.ImageSkipped,
+                null,
+                "SVG renderer",
+                skipReason ?? "The image is not drawn."));
+            return;
+        }
 
         AffineMatrix localFlip = new(1, 0, 0, -1, 0, 1);
         AffineMatrix combined = localFlip.Multiply(op.Transform);

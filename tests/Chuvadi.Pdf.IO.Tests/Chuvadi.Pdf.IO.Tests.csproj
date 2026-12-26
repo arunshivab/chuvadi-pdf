@@ -38,6 +38,10 @@
     <None Update="fixtures\hybrid_xrefstm_structtree.pdf">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <!-- 3.37.0 (D-520): linearized-writer acceptance fixtures -->
+    <None Update="fixtures\linearize\*.pdf">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
 
 </Project>

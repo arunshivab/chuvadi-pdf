@@ -30,6 +30,22 @@ int KeyBits
 
 Gets the source document's file-key length in bits (the `/Length` entry).
 
+## Methods
+
+### `HasSameProtectionAs`
+
+```csharp
+bool HasSameProtectionAs(SourceEncryptionLock other)
+```
+
+Tests whether this lock protects a document with the same security as `other` (3.37.0, D-421): the same algorithm and key length, the same file key, the same `/ID`, and the same owner/user password hashes in the `/Encrypt` dictionary. Locks captured from two copies of the same encrypted file compare equal; locks from differently encrypted files do not. Used to detect a mismatched-protection join before writing, without ever exposing the file key.
+
+**Parameters**
+
+- `other` — The lock to compare against.
+
+**Returns:** `true` when both locks carry the same protection.
+
 ---
 
 _Source: [`src/Chuvadi.Pdf.Encryption/SourceEncryptionLock.cs`](../../../src/Chuvadi.Pdf.Encryption/SourceEncryptionLock.cs)_

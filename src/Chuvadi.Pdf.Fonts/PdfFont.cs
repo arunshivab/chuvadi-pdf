@@ -76,7 +76,16 @@ public sealed class PdfFont
         _toUnicodeMap = toUnicodeMap;
         _encoding = encoding;
         _maxByteCount = DeriveMaxByteCount(toUnicodeMap, codespaceRanges, isComposite);
+        IsComposite = isComposite;
     }
+
+    /// <summary>
+    /// Gets whether this is a composite (Type0) font, whose character codes may
+    /// span more than one byte. N-1 (D-495): the redactor must never step a
+    /// composite font's codes byte-by-byte; when their lengths are not known it
+    /// fails closed instead, so a multi-byte code is never split.
+    /// </summary>
+    public bool IsComposite { get; }
 
     // ── Factory ───────────────────────────────────────────────────────────
 
@@ -270,12 +279,37 @@ public sealed class PdfFont
     }
 
     /// <summary>
+    /// Steps a show operand's bytes into glyphs, each with its byte length and
+    /// advance width (1000-unit glyph space). A composite (Type0) font steps by
+    /// code — two bytes for Identity-H, or per its predefined CMap — and a simple
+    /// font one byte per glyph. The redactor uses this to locate and remove whole
+    /// glyphs without splitting a multi-byte code (3.37.0, D-492 C-1).
+    /// </summary>
+    /// <param name="bytes">The raw bytes of a <c>Tj</c>/<c>TJ</c> string operand.</param>
+    /// <returns>The glyph steps in order, or an empty list when the widths are unknown.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="bytes"/> is null.</exception>
+    public IReadOnlyList<GlyphStep> StepGlyphs(byte[] bytes)
+    {
+        ArgumentNullException.ThrowIfNull(bytes);
+        return _widths is null ? System.Array.Empty<GlyphStep>() : _widths.Steps(bytes);
+    }
+
+    /// <summary>
     /// Gets whether the font writes vertically: a Type 0 font whose
     /// <c>/Encoding</c> is a vertical predefined CMap (<c>Identity-V</c>,
     /// <c>UniJIS-UTF16-V</c> and so on). <see cref="TryMeasure"/> then gives
     /// the vertical advance (normally negative). Since 3.35.0.
     /// </summary>
-    public bool IsVertical => _cmap?.IsVertical ?? false;
+    public bool IsVertical => _cmap?.IsVertical ?? (_widths?.IsVertical ?? false);
+
+    /// <summary>
+    /// Gets whether this composite font's writing mode is indeterminate: its
+    /// embedded CMap's body <c>/WMode</c> and stream-dictionary <c>/WMode</c>
+    /// conflict, or one is present but unreadable. Viewers then lay the text
+    /// out differently, so a redactor must fail closed on any run that touches
+    /// a redaction box rather than trust one orientation (D-502 N-1a).
+    /// </summary>
+    public bool IsVerticalIndeterminate => _widths?.VerticalIndeterminate ?? false;
 
     /// <summary>
     /// Converts a sequence of bytes from a PDF text string operator to Unicode text.
@@ -503,7 +537,7 @@ public sealed class PdfFont
 
     // ── ToUnicode parsing ─────────────────────────────────────────────────
 
-    private static byte[] DecodeFilterChain(PdfStream stream, IPdfObjectResolver resolver)
+    internal static byte[] DecodeFilterChain(PdfStream stream, IPdfObjectResolver resolver)
     {
         byte[] current = stream.RawBytes;
         PdfPrimitive? filter = stream.Dictionary.TryGetValue(PdfName.Filter, out PdfPrimitive? fv)
@@ -621,3 +655,14 @@ public sealed class PdfFont
         return parser.ParseFull();
     }
 }
+
+/// <summary>
+/// One glyph step over a text show operand (3.37.0, D-492 C-1): the number of
+/// bytes the code occupies, its advance <see cref="Width"/> in 1000-unit glyph
+/// space, and whether it is a single-byte space (code 32) subject to word
+/// spacing. Produced by <see cref="PdfFont.StepGlyphs(byte[])"/>.
+/// </summary>
+/// <param name="ByteLength">Bytes the code occupies: 1 for a simple font, 2 for Identity-H.</param>
+/// <param name="Width">Advance width in 1000-unit glyph space.</param>
+/// <param name="WordSpaceByte">True for a single-byte space (code 32) that takes word spacing.</param>
+public readonly record struct GlyphStep(int ByteLength, double Width, bool WordSpaceByte);

@@ -15,7 +15,17 @@ public static class HeaderFooter
 __static__
 
 ```csharp
-static void Apply(Stream output, PdfDocument document, HeaderFooterOptions options)
+static void Apply(Stream output, PdfDocument document, HeaderFooterOptions options) => Apply(output, document, options, false)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `Apply`
+
+__static__
+
+```csharp
+static void Apply(Stream output, PdfDocument document, HeaderFooterOptions options, bool allowSignatureInvalidation = false)
 ```
 
 Applies a header and/or footer to `document`.
@@ -25,6 +35,7 @@ Applies a header and/or footer to `document`.
 - `output` — The stream to write the updated PDF to.
 - `document` — The source document.
 - `options` — Header/footer content and layout options. <exception cref="ArgumentNullException"> Thrown when any argument is null. </exception>
+- `allowSignatureInvalidation` — When `false` (the default) and the source carries a digital signature, the write is refused with a `SignedDocumentModificationException`, because rewriting the file invalidates the signature; pass `true` to rewrite anyway, reporting the voided signature through `OnWarning` (3.37.0, D-530).
 
 ### `ResolveSegments`
 
@@ -34,7 +45,7 @@ __static__
 static IReadOnlyList<HeaderFooterSegment> ResolveSegments(PdfDocument document, int pageIndex, HeaderFooterOptions options)
 ```
 
-Resolves exactly what `Apply` would draw on one page — each non-empty header/footer segment with its token-substituted text and its placement — without writing a document. A live preview built from these segments matches the output byte-for-byte in text and position, because `Apply` draws from the same computation.
+Resolves exactly what `Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, Chuvadi.Pdf.Operations.HeaderFooterOptions)` would draw on one page — each non-empty header/footer segment with its token-substituted text and its placement — without writing a document. A live preview built from these segments matches the output byte-for-byte in text and position, because `Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, Chuvadi.Pdf.Operations.HeaderFooterOptions)` draws from the same computation.
 
 **Parameters**
 
@@ -52,7 +63,7 @@ __static__
 static string ResolveText(string template, int pageIndex, int totalPages, HeaderFooterOptions options)
 ```
 
-Substitutes header/footer tokens in a single template for one page, using the same context `Apply` builds (1-based page number, total pages, `HeaderFooterOptions.FilePath` and `HeaderFooterOptions.Timestamp`).
+Substitutes header/footer tokens in a single template for one page, using the same context `Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, Chuvadi.Pdf.Operations.HeaderFooterOptions)` builds (1-based page number, total pages, `HeaderFooterOptions.FilePath` and `HeaderFooterOptions.Timestamp`).
 
 **Parameters**
 

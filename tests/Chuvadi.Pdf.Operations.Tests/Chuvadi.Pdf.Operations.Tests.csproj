@@ -22,6 +22,10 @@
     <ProjectReference Include="..\..\benchmarks\Chuvadi.Benchmarks.Compression\Chuvadi.Benchmarks.Compression.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Shared\PdfFileOracle.cs" Link="Shared\PdfFileOracle.cs" />
+  </ItemGroup>
+
 
   <!-- Test fixtures: copy to bin/ so File.Exists("...") works at runtime -->
   <ItemGroup>
@@ -29,6 +33,12 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Include="..\Chuvadi.Pdf.Authoring.Tests\Fixtures\LiberationSerif-Regular.ttf" Link="Fixtures\LiberationSerif-Regular.ttf" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="fixtures\img_decode_rgb8.pdf">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Update="fixtures\big_decode_rgb8.pdf">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
 
 </Project>

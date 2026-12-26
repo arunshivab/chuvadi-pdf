@@ -217,7 +217,7 @@ Full list: `docs/BASELINE.md`.
 
 ```
 chuvadi/
-├── src/                       # production code (no NuGet deps), 33 packages
+├── src/                       # production code (no NuGet deps), 35 packages
 │   ├── Chuvadi.Pdf.Primitives/        # tokens, names, primitive objects
 │   ├── Chuvadi.Pdf.Filters/           # Flate, LZW, ASCII*, RunLength, CCITT
 │   ├── Chuvadi.Pdf.Objects/           # indirect object store, resolution

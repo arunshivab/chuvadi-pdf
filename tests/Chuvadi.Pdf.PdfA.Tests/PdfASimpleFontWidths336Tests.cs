@@ -27,14 +27,30 @@ public sealed class PdfASimpleFontWidths336Tests
     private const int RenderedCode = 0x41;
 
     [Fact]
-    public void RenderedGlyphWithWrongWidth_IsReportedAsViolation()
+    public void RenderedGlyphWithWrongWidth_IsViolationForPdfA1b()
     {
         byte[] program = LatinProgram();
         byte[] input = SimpleTrueTypeDoc(program, declaredWidth: 1, renderGlyph: true);
 
-        PdfAResult result = Convert(input);
+        PdfAResult result = Convert(input, PdfAConformance.PdfA1B);
 
         result.Violations.Should().Contain(v => v.Contains("simple TrueType", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void RenderedGlyphWithWrongWidth_IsWarningNotViolationForPdfA2b()
+    {
+        // 3.37.0 (D-434, Tier 0 / PDF/A regression): the width-consistency check
+        // is conformance-level-aware. PDF/A-2b, which veraPDF accepts, takes a
+        // warning and still converts (as on 3.35.0) rather than a refusal that
+        // was stricter than veraPDF.
+        byte[] program = LatinProgram();
+        byte[] input = SimpleTrueTypeDoc(program, declaredWidth: 1, renderGlyph: true);
+
+        PdfAResult result = Convert(input, PdfAConformance.PdfA2B);
+
+        result.Violations.Should().NotContain(v => v.Contains("simple TrueType", StringComparison.Ordinal));
+        result.Warnings.Should().Contain(v => v.Contains("simple TrueType", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -43,9 +59,10 @@ public sealed class PdfASimpleFontWidths336Tests
         byte[] program = LatinProgram();
         byte[] input = SimpleTrueTypeDoc(program, declaredWidth: ExpectedWidth(program, RenderedCode), renderGlyph: true);
 
-        PdfAResult result = Convert(input);
+        PdfAResult result = Convert(input, PdfAConformance.PdfA2B);
 
         result.Violations.Should().NotContain(v => v.Contains("simple TrueType", StringComparison.Ordinal));
+        result.Warnings.Should().NotContain(v => v.Contains("simple TrueType", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -56,7 +73,7 @@ public sealed class PdfASimpleFontWidths336Tests
         byte[] program = LatinProgram();
         byte[] input = SimpleTrueTypeDoc(program, declaredWidth: 1, renderGlyph: false);
 
-        PdfAResult result = Convert(input);
+        PdfAResult result = Convert(input, PdfAConformance.PdfA2B);
 
         result.Violations.Should().NotContain(v => v.Contains("simple TrueType", StringComparison.Ordinal));
     }
@@ -72,11 +89,11 @@ public sealed class PdfASimpleFontWidths336Tests
         return (int)Math.Round(loader.GetGlyphMetrics(gid).AdvanceWidth * 1000.0 / loader.UnitsPerEm);
     }
 
-    private static PdfAResult Convert(byte[] input)
+    private static PdfAResult Convert(byte[] input, PdfAConformance conformance)
     {
         using PdfDocument doc = PdfDocument.Open(new MemoryStream(input), leaveOpen: false);
         using MemoryStream output = new MemoryStream();
-        return PdfAWriter.Write(output, doc, new PdfAOptions { Conformance = PdfAConformance.PdfA2B });
+        return PdfAWriter.Write(output, doc, new PdfAOptions { Conformance = conformance });
     }
 
     private static byte[] SimpleTrueTypeDoc(byte[] program, int declaredWidth, bool renderGlyph)

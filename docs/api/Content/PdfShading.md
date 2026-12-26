@@ -2,7 +2,7 @@
 
 **Class** in `Chuvadi.Pdf.Content` (Content)
 
-An axial (Type 2) or radial (Type 3) shading (PDF 32000-1:2008 §8.7.4.5). Use `Parse` to build one from a shading dictionary, then read `Coords` for geometry and `EvaluateRgb` for the colour at a normalised position along the axis.
+An axial (Type 2) or radial (Type 3) shading (PDF 32000-1:2008 §8.7.4.5). Use `Parse(Chuvadi.Pdf.Primitives.PdfPrimitive, Chuvadi.Pdf.Objects.PdfObjectStore)` to build one from a shading dictionary, then read `Coords` for geometry and `EvaluateRgb` for the colour at a normalised position along the axis.
 
 ```csharp
 public sealed class PdfShading
@@ -89,7 +89,17 @@ True for a radial shading.
 __static__
 
 ```csharp
-static PdfShading Parse(PdfPrimitive shading, PdfObjectStore objects)
+static PdfShading Parse(PdfPrimitive shading, PdfObjectStore objects) => Parse(shading, objects, null)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `Parse`
+
+__static__
+
+```csharp
+static PdfShading Parse(PdfPrimitive shading, PdfObjectStore objects, ResolvedColorSpace? cmykOutputIntent = null)
 ```
 
 Parses an axial or radial shading dictionary (or shading stream, whose dictionary is used).
@@ -98,6 +108,7 @@ Parses an axial or radial shading dictionary (or shading stream, whose dictionar
 
 - `shading` — The shading object or reference.
 - `objects` — The object store for resolving references.
+- `cmykOutputIntent` — The document's CMYK output-intent space, used to convert a DeviceCMYK shading's stop colours through a profile (3.37.0, #61); null keeps the naive path. An ICCBased /N 4 shading always converts through its own profile.
 
 **Returns:** The parsed shading. <exception cref="ContentException"> Thrown for an unsupported shading type or a malformed dictionary. </exception>
 

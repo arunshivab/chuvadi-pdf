@@ -24,8 +24,11 @@ public sealed class PdfAOptions
     public required PdfAConformance Conformance { get; init; }
 
     /// <summary>
-    /// An ICC RGB output profile for the output intent. When null, a bundled
-    /// public-domain sRGB profile is used.
+    /// An ICC output profile for the output intent. The component count
+    /// (<c>/N</c>) is read from the profile header, so a Gray, RGB or CMYK
+    /// profile may be supplied; a CMYK output intent (3.37.0, #76) lets the
+    /// document use DeviceCMYK colour. When null, a bundled public-domain sRGB
+    /// profile is used.
     /// </summary>
     public byte[]? OutputIntentIccProfile { get; init; }
 

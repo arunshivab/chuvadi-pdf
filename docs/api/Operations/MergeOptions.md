@@ -2,7 +2,7 @@
 
 **Class** in `Chuvadi.Pdf.Operations` (Operations)
 
-Options for `PageOperations.Merge(System.IO.Stream, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Documents.PdfDocument}, MergeOptions)`. Controls whether and how each input document's outline (bookmark) tree is carried into the merged output.
+Options for `PageOperations.Merge(System.IO.Stream, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Documents.PdfDocument}, MergeOptions, bool)`. Controls whether and how each input document's outline (bookmark) tree is carried into the merged output.
 
 ```csharp
 public sealed class MergeOptions
@@ -48,7 +48,15 @@ Gets or initialises how the inputs' form fields are carried (3.34.0, D-335). Def
 Chuvadi.Pdf.IO.EncryptionOptions? Encryption
 ```
 
-Gets or initialises the encryption applied to the merged output, or null (the default) to write it unencrypted (3.34.0, D-335). The inputs' own encryption is never carried over.
+Gets or initialises the encryption applied to the merged output, or null (the default) to write it unencrypted (3.34.0, D-335). The inputs' own encryption is never carried over unless `PreserveEncryption` is set.
+
+### `PreserveEncryption`
+
+```csharp
+Chuvadi.Pdf.Encryption.SourceEncryptionLock? PreserveEncryption
+```
+
+Gets or initialises a lock captured from one of the inputs (`Chuvadi.Pdf.Documents.PdfDocument.CaptureEncryptionLock`) to encrypt the merged output with that source's protection (3.37.0, D-421) — the named-source override for a join. Null (the default) writes the output unencrypted unless `Encryption` is set.
 
 ---
 

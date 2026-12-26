@@ -13,6 +13,7 @@ using Chuvadi.Pdf.Documents;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.Images;
 using Chuvadi.Pdf.Primitives;
+using Chuvadi.Pdf.TestSupport;
 using FluentAssertions;
 using Xunit;
 
@@ -213,23 +214,35 @@ public sealed class RedactionPartialImageTests
     {
         // Drawn from two pages with different resources: the form cannot be
         // given one copy, so a partly covered image is removed whole.
-        byte[] output = Redact(
-            Build(new List<byte[]>
-            {
-                Obj("<</Type/Catalog/Pages 2 0 R>>"),
-                Obj("<</Type/Pages/Kids[3 0 R 7 0 R]/Count 2>>"),
-                Obj("<</Type/Page/Parent 2 0 R" + Media
-                    + "/Resources<</XObject<</Fm0 5 0 R/Im0 6 0 R>>>>/Contents 4 0 R>>"),
-                Stream(string.Empty, "/Fm0 Do"),
-                Stream("/Type/XObject/Subtype/Form/BBox[0 0 400 400]", "q 100 0 0 100 100 100 cm /Im0 Do Q"),
-                MarkerImage(),
-                Obj("<</Type/Page/Parent 2 0 R" + Media
-                    + "/Resources<</XObject<</Fm0 5 0 R/Im0 9 0 R>>>>/Contents 8 0 R>>"),
-                Stream(string.Empty, "/Fm0 Do"),
-                MarkerImage(),
-            }),
-            LeftHalf);
+        byte[] input = Build(new List<byte[]>
+        {
+            Obj("<</Type/Catalog/Pages 2 0 R>>"),
+            Obj("<</Type/Pages/Kids[3 0 R 7 0 R]/Count 2>>"),
+            Obj("<</Type/Page/Parent 2 0 R" + Media
+                + "/Resources<</XObject<</Fm0 5 0 R/Im0 6 0 R>>>>/Contents 4 0 R>>"),
+            Stream(string.Empty, "/Fm0 Do"),
+            Stream("/Type/XObject/Subtype/Form/BBox[0 0 400 400]", "q 100 0 0 100 100 100 cm /Im0 Do Q"),
+            MarkerImage(),
+            Obj("<</Type/Page/Parent 2 0 R" + Media
+                + "/Resources<</XObject<</Fm0 5 0 R/Im0 9 0 R>>>>/Contents 8 0 R>>"),
+            Stream(string.Empty, "/Fm0 Do"),
+            MarkerImage(),
+        });
 
+        byte[] output = Redact(input, LeftHalf);
+
+        // D-501 §C: the old check (NotContain("CvRedIm"), a replacement-image
+        // name) passed even when nothing was redacted, since no replacement was
+        // then written. QZX is the covered image's per-pixel marker, shared by
+        // BOTH placements (page 1, covered; page 2, not). Assert the occurrence
+        // count strictly DROPS (page 1's copy removed whole) but stays positive
+        // (page 2's copy survives). A do-nothing redaction leaves it unchanged.
+        int inputMarkers = PdfFileOracle.Read(input).Count("QZX");
+        int outputMarkers = PdfFileOracle.Read(output).Count("QZX");
+        inputMarkers.Should().BeGreaterThan(0, "positive control: the covered image's marker is in the input");
+        outputMarkers.Should().BeLessThan(inputMarkers,
+            "page 1's covered image must be removed whole, so its marker pixels leave the file");
+        outputMarkers.Should().BeGreaterThan(0, "page 2's uncovered copy must survive");
         Latin1(output).Should().NotContain("CvRedIm");
     }
 

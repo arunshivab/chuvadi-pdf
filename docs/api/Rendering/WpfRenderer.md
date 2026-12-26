@@ -10,7 +10,7 @@ public sealed class WpfRenderer
 
 ## Remarks
 
-Translates each `RenderOp` into WPF drawing primitives via `DrawingContext`. `PathOp` becomes a `StreamGeometry` drawn with `DrawingContext.DrawGeometry`; `TextOp` becomes a `FormattedText` drawn with `DrawingContext.DrawText`; `ImageOp` becomes a `BitmapSource` drawn with `DrawingContext`.  
+Translates each `RenderOp` into WPF drawing primitives via `DrawingContext`. `PathOp` becomes a `StreamGeometry` drawn with `DrawingContext.DrawGeometry`; `TextOp` becomes a `FormattedText` drawn with `DrawingContext.DrawText`; `ImageOp` becomes a `BitmapSource` drawn with `DrawingContext`; `ShadingOp` becomes a gradient brush (axial/radial) or flat-filled mesh triangles (3.37.0, D-491).  
 
  Coordinate handling: the renderer applies an outer `(1, 0, 0, -1, -x0, y0 + height)` transform, where `x0`, `y0`, `height` are the shown page box's corner and height, so PDF coordinates flow through directly and the box's lower-left corner lands at the visual's bottom-left. Text runs receive a local counter-flip so glyphs read upright. Since 3.32.0 the shown box is the CropBox by default (see `DisplayBox`), the visual is clipped to it, and a box that does not start at 0,0 is drawn where it is (backlog 38).
 

@@ -35,7 +35,7 @@ public sealed class StandardFontEmbedOptions
     public bool AllowEncryptedInput { get; init; }
 }
 
-/// <summary>What <see cref="StandardFontEmbedder.Embed"/> did.</summary>
+/// <summary>What <see cref="StandardFontEmbedder.Embed(Chuvadi.Pdf.Documents.PdfDocument, System.IO.Stream, Chuvadi.Pdf.Operations.StandardFontEmbedOptions)"/> did.</summary>
 public sealed class StandardFontEmbedResult
 {
     internal StandardFontEmbedResult(IReadOnlyList<string> embeddedFonts, IReadOnlyList<string> notEmbedded)
@@ -71,6 +71,10 @@ public sealed class StandardFontEmbedResult
 /// </remarks>
 public static class StandardFontEmbedder
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static StandardFontEmbedResult Embed(PdfDocument document, Stream output, StandardFontEmbedOptions? options) => Embed(document, output, options, false);
+
     private static readonly PdfName ResourcesKey = PdfName.Intern("Resources");
     private static readonly PdfName DefaultResourcesKey = PdfName.Intern("DR");
 
@@ -86,7 +90,8 @@ public static class StandardFontEmbedder
     /// <exception cref="OperationsException">
     /// The document is encrypted and <see cref="StandardFontEmbedOptions.AllowEncryptedInput"/> is false.
     /// </exception>
-    public static StandardFontEmbedResult Embed(PdfDocument document, Stream output, StandardFontEmbedOptions? options = null)
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
+    public static StandardFontEmbedResult Embed(PdfDocument document, Stream output, StandardFontEmbedOptions? options = null, bool allowSignatureInvalidation = false)
     {
         return PdfWriteGuard.Run(document, "written", () =>
         {
@@ -150,7 +155,7 @@ public static class StandardFontEmbedder
             objects.Sort((a, b) => a.Id.ObjectNumber.CompareTo(b.Id.ObjectNumber));
             PdfWriter.Write(output, objects, trailer);
             return new StandardFontEmbedResult(session.Embedded, session.NotEmbedded.ToArray());
-        });
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // Hands every /Resources and /DR dictionary held directly in a value

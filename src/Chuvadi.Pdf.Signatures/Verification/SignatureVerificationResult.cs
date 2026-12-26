@@ -133,6 +133,15 @@ public sealed class SignatureVerificationResult
     public bool CoversWholeDocument { get; init; }
 
     /// <summary>
+    /// True when the signer's key is weaker than today's baseline — an RSA key
+    /// shorter than 2048 bits (3.37.0, D-434 / SIG-11). The signature may still
+    /// be cryptographically intact, so this does not by itself change
+    /// <see cref="Status"/>; it warns the caller, and <see cref="Message"/> says
+    /// so. A non-RSA key, or one that could not be read, is not flagged.
+    /// </summary>
+    public bool WeakSignerKey { get; init; }
+
+    /// <summary>
     /// True when <see cref="Status"/> is <see cref="SignatureVerificationStatus.Valid"/>:
     /// the signature is intact, the file was not changed after signing beyond
     /// later signatures or validation data, and the signer's certificate

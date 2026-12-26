@@ -31,6 +31,16 @@ public sealed class XfaValidationResult
 /// </summary>
 public static class XfaScriptRunner
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static XfaValidationResult RunValidate(XfaNode root, XfaScriptHost host) => RunValidate(root, host, null);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void RunCalculate(XfaNode root, XfaScriptHost host) => RunCalculate(root, host, null);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void RunInitialize(XfaNode root, XfaScriptHost host) => RunInitialize(root, host, null);
+
     /// <summary>
     /// Runs all <c>initialize</c> scripts across the tree, in document order.
     /// Each script's writes (typically <c>this.rawValue = ...</c>) mutate the
@@ -39,22 +49,24 @@ public static class XfaScriptRunner
     /// <param name="root">The template root.</param>
     /// <param name="host">The scripting host bound to the same root.</param>
     /// <exception cref="ArgumentNullException">A required argument is null.</exception>
-    public static void RunInitialize(XfaNode root, XfaScriptHost host)
+    /// <param name="diagnostics">Optional sink that receives a message for each script skipped because it failed or exhausted the budget; null keeps the skips silent.</param>
+    public static void RunInitialize(XfaNode root, XfaScriptHost host, ICollection<string>? diagnostics = null)
     {
         ArgumentNullException.ThrowIfNull(root);
         ArgumentNullException.ThrowIfNull(host);
-        RunEvent(root, host, XfaScriptEvent.Initialize);
+        RunEvent(root, host, XfaScriptEvent.Initialize, diagnostics);
     }
 
     /// <summary>Runs all <c>calculate</c> scripts across the tree, in document order.</summary>
     /// <param name="root">The template root.</param>
     /// <param name="host">The scripting host bound to the same root.</param>
     /// <exception cref="ArgumentNullException">A required argument is null.</exception>
-    public static void RunCalculate(XfaNode root, XfaScriptHost host)
+    /// <param name="diagnostics">Optional sink that receives a message for each script skipped because it failed or exhausted the budget; null keeps the skips silent.</param>
+    public static void RunCalculate(XfaNode root, XfaScriptHost host, ICollection<string>? diagnostics = null)
     {
         ArgumentNullException.ThrowIfNull(root);
         ArgumentNullException.ThrowIfNull(host);
-        RunEvent(root, host, XfaScriptEvent.Calculate);
+        RunEvent(root, host, XfaScriptEvent.Calculate, diagnostics);
     }
 
     /// <summary>
@@ -65,7 +77,8 @@ public static class XfaScriptRunner
     /// <param name="host">The scripting host bound to the same root.</param>
     /// <returns>The validation result.</returns>
     /// <exception cref="ArgumentNullException">A required argument is null.</exception>
-    public static XfaValidationResult RunValidate(XfaNode root, XfaScriptHost host)
+    /// <param name="diagnostics">Optional sink that receives a message for each validate script skipped because it failed or exhausted the budget; null keeps the skips silent.</param>
+    public static XfaValidationResult RunValidate(XfaNode root, XfaScriptHost host, ICollection<string>? diagnostics = null)
     {
         ArgumentNullException.ThrowIfNull(root);
         ArgumentNullException.ThrowIfNull(host);
@@ -80,7 +93,7 @@ public static class XfaScriptRunner
                     continue;
                 }
 
-                if (!RunValidateScript(script, node, host))
+                if (!RunValidateScript(script, node, host, diagnostics))
                 {
                     result.AddFailure(node);
                 }
@@ -90,7 +103,7 @@ public static class XfaScriptRunner
         return result;
     }
 
-    private static void RunEvent(XfaNode root, XfaScriptHost host, XfaScriptEvent activity)
+    private static void RunEvent(XfaNode root, XfaScriptHost host, XfaScriptEvent activity, ICollection<string>? diagnostics)
     {
         Walk(root, node =>
         {
@@ -98,13 +111,13 @@ public static class XfaScriptRunner
             {
                 if (script.Event == activity)
                 {
-                    RunOne(script, node, host);
+                    RunOne(script, node, host, diagnostics);
                 }
             }
         });
     }
 
-    private static void RunOne(XfaScript script, XfaNode node, XfaScriptHost host)
+    private static void RunOne(XfaScript script, XfaNode node, XfaScriptHost host, ICollection<string>? diagnostics)
     {
         try
         {
@@ -117,13 +130,16 @@ public static class XfaScriptRunner
                 new XfaFormCalcEngine(host).Execute(script.Source, node);
             }
         }
-        catch (XfaScriptException)
+        catch (XfaScriptException ex)
         {
-            // Fail soft: skip this script, leave form state untouched.
+            // Fail soft: skip this script, leave form state untouched. 3.37.0
+            // (D-434, Tier 0 / XFA-04): report the skip to the caller's sink so
+            // a failed or budget-stopped script is no longer silent.
+            diagnostics?.Add("XFA " + script.Event + " script was skipped: " + ex.Message);
         }
     }
 
-    private static bool RunValidateScript(XfaScript script, XfaNode node, XfaScriptHost host)
+    private static bool RunValidateScript(XfaScript script, XfaNode node, XfaScriptHost host, ICollection<string>? diagnostics)
     {
         try
         {
@@ -139,9 +155,11 @@ public static class XfaScriptRunner
             string result = new XfaFormCalcEngine(host).Execute(script.Source, node);
             return CoerceBoolean(result);
         }
-        catch (XfaScriptException)
+        catch (XfaScriptException ex)
         {
-            // A script that cannot run does not fail validation.
+            // A script that cannot run does not fail validation. 3.37.0 (D-434,
+            // Tier 0 / XFA-04): but the skip is reported to the caller's sink.
+            diagnostics?.Add("XFA validate script was skipped: " + ex.Message);
             return true;
         }
     }

@@ -21,6 +21,10 @@ namespace Chuvadi.Pdf.Rendering.DisplayList;
 /// </summary>
 public static class DisplayListBuilder
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static PageDisplayList Build(PdfDocument document, int pageIndex, OptionalContentVisibility optionalContent, AnnotationMode annotations, bool flattenTransforms) => Build(document, pageIndex, optionalContent, annotations, flattenTransforms, false, false);
+
     /// <summary>
     /// Builds a display list for the given page.
     /// </summary>
@@ -85,12 +89,25 @@ public static class DisplayListBuilder
     /// <param name="optionalContent">Which layers are visible.</param>
     /// <param name="annotations">Which annotations are drawn.</param>
     /// <param name="flattenTransforms">As for <see cref="Build(PdfDocument, int, bool)"/>.</param>
+    /// <param name="warnOnGraphicsStateDepth">
+    /// When <see langword="true"/> (set by the SVG render path), over-deep
+    /// graphics-state nesting is warned through the document's receiver and
+    /// drawing continues; when <see langword="false"/> (the default, used by the
+    /// text/search reading path and redaction) it throws
+    /// <see cref="PdfLimitExceededException"/> (3.37.0, D-421 / D-436 B).
+    /// </param>
+    /// <param name="viewerStyleStreamJoin">
+    /// When <see langword="true"/>, the page's content streams are joined without
+    /// the §7.8.2 whitespace separator (matching Poppler for a string split across
+    /// streams); default <see langword="false"/> is spec-correct (3.37.0, backlog #73).
+    /// </param>
     /// <returns>The page's display list.</returns>
     /// <exception cref="ArgumentNullException">Thrown when an argument is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when the page index is out of range.</exception>
     public static PageDisplayList Build(
         PdfDocument document, int pageIndex, OptionalContentVisibility optionalContent,
-        AnnotationMode annotations, bool flattenTransforms = false)
+        AnnotationMode annotations, bool flattenTransforms = false, bool warnOnGraphicsStateDepth = false,
+        bool viewerStyleStreamJoin = false)
     {
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(optionalContent);
@@ -100,7 +117,7 @@ public static class DisplayListBuilder
         }
 
         PdfPage page = document.Pages[pageIndex];
-        return new Builder(document, optionalContent, annotations).BuildPage(page, flattenTransforms);
+        return new Builder(document, optionalContent, annotations, warnOnGraphicsStateDepth, viewerStyleStreamJoin).BuildPage(page, flattenTransforms);
     }
 
     /// <summary>
@@ -132,6 +149,44 @@ public static class DisplayListBuilder
     private sealed class Builder : IContentOperatorSink
     {
         private readonly PdfDocument _doc;
+
+        // 3.37.0 (#61 cp3): the document's CMYK output-intent colour space, so a
+        // DeviceCMYK fill/stroke converts through the profile (SVG parity with the
+        // raster path, cp49) instead of the naive math. Resolved lazily — a fast
+        // null when the document declares no CMYK output intent (the common case),
+        // so there is no ICC parse where there is no profile. ICCBased /N 4 fills
+        // already convert through their own profile via the scn path.
+        private ResolvedColorSpace? _cmykOutputIntent;
+        private bool _cmykOutputIntentResolved;
+
+        private ResolvedColorSpace? CmykOutputIntent
+        {
+            get
+            {
+                if (!_cmykOutputIntentResolved)
+                {
+                    _cmykOutputIntent = Chuvadi.Pdf.Content.OutputIntentCmyk.Resolve(_doc.CmykOutputIntentProfile, _doc.Objects);
+                    _cmykOutputIntentResolved = true;
+                }
+
+                return _cmykOutputIntent;
+            }
+        }
+
+        private PdfColor CmykToPdfColor(double c, double m, double y, double k)
+        {
+            ResolvedColorSpace? outputIntent = CmykOutputIntent;
+            if (outputIntent is not null)
+            {
+                double[] rgb = outputIntent.ToRgb(new double[] { c, m, y, k });
+                if (rgb.Length >= 3)
+                {
+                    return PdfColor.Rgb(rgb[0], rgb[1], rgb[2]);
+                }
+            }
+
+            return PdfColor.Cmyk(c, m, y, k);
+        }
         private readonly BuilderStateStack _stack = new();
         private readonly List<RenderOp> _ops = new();
         private readonly Dictionary<string, FontWidths> _widthsByKey = new();
@@ -182,7 +237,13 @@ public static class DisplayListBuilder
         private const int MaxPatternDepth = 8;
         private const int MaxTilingTiles = 4096;
         private readonly Dictionary<(PdfStream Cell, PdfColor? Color), PageDisplayList> _tilingCellCache = new();
-        private const int MaxFormDepth = 12;
+        // Form XObjects are entered up to this nesting depth. Aligned with the
+        // redactor's own form-collection depth (D-492 C-3) so the pattern
+        // locator and RedactionVerifier — which read this display list — see as
+        // deep as the redactor rewrites; forms deeper than this are blanked by
+        // the redactor (C-2), so nothing below it survives unredacted. Real
+        // documents do not nest form XObjects anywhere near this deep.
+        private const int MaxFormDepth = 32;
 
         // A soft mask's group (ReadSoftMask/BuildSoftMaskGroup) and a Type 3
         // glyph's procedure (GetOrBuildType3GlyphList) each build a sub-list;
@@ -230,6 +291,18 @@ public static class DisplayListBuilder
                 warn(new PdfWarning(PdfWarningKind.StreamDamaged, _pageNumber, "content", reason + " What came before is drawn; the rest is left out."));
             }
         }
+
+        /// <inheritdoc />
+        public bool WarnOnGraphicsStateDepth => _warnOnGraphicsStateDepth;
+
+        /// <inheritdoc />
+        public void GraphicsStateDepthExceeded(int depth)
+        {
+            if (_doc.Objects.OnWarning is Action<PdfWarning> warn && _warned.Add("graphics-state depth"))
+            {
+                warn(new PdfWarning(PdfWarningKind.GraphicsStateDepthExceeded, _pageNumber, "content", "The graphics-state nesting (q without a matching Q) exceeds the limit; the page is drawn anyway, with deeper nesting kept."));
+            }
+        }
         private readonly List<bool> _hiddenStack = new();
         private int _hiddenDepth;
 
@@ -263,12 +336,23 @@ public static class DisplayListBuilder
         // few legitimate breaks. Better than the opposite.
         private const double GapToleranceFraction = 0.3;
 
-        internal Builder(PdfDocument doc, OptionalContentVisibility visibility, AnnotationMode annotations = AnnotationMode.View)
+        internal Builder(PdfDocument doc, OptionalContentVisibility visibility, AnnotationMode annotations = AnnotationMode.View, bool warnOnGraphicsStateDepth = false, bool viewerStyleStreamJoin = false)
         {
             _doc = doc;
             _visibility = visibility;
             _annotationMode = annotations;
+            _warnOnGraphicsStateDepth = warnOnGraphicsStateDepth;
+            _viewerStyleStreamJoin = viewerStyleStreamJoin;
         }
+
+        // 3.37.0 (backlog #73): join the page's content streams viewer-style
+        // (no §7.8.2 whitespace separator) when the render opted in.
+        private readonly bool _viewerStyleStreamJoin;
+
+        // 3.37.0 (D-421 / D-436 B): true only when this list is being built for a
+        // render (SVG); the text/search reading path and redaction leave it false
+        // so the graphics-state-depth limit still throws.
+        private readonly bool _warnOnGraphicsStateDepth;
 
         // 3.31 (D-146): which annotations are drawn, and the one being drawn
         // now (stamped on every op it produces).
@@ -286,7 +370,7 @@ public static class DisplayListBuilder
             _resources = page.Resources;
             if (_annotationMode != AnnotationMode.FormFieldsOnly)
             {
-                byte[] content = ContentStreamLoader.Load(page.Contents, _doc.Objects, page.PageNumber);
+                byte[] content = ContentStreamLoader.Load(page.Contents, _doc.Objects, page.PageNumber, _viewerStyleStreamJoin);
                 ContentStreamWalker.Walk(content, this);
             }
 
@@ -759,7 +843,7 @@ public static class DisplayListBuilder
         public void SetFillCmyk(double c, double m, double y, double k)
         {
             if (_suppressColorOps) { return; }
-            _stack.Current.FillColor = PdfColor.Cmyk(c, m, y, k);
+            _stack.Current.FillColor = CmykToPdfColor(c, m, y, k);
             _stack.Current.FillColorSpace = null;
             _stack.Current.FillShadingPattern = null;
             _stack.Current.FillTilingPattern = null;
@@ -769,7 +853,7 @@ public static class DisplayListBuilder
         public void SetStrokeCmyk(double c, double m, double y, double k)
         {
             if (_suppressColorOps) { return; }
-            _stack.Current.StrokeColor = PdfColor.Cmyk(c, m, y, k);
+            _stack.Current.StrokeColor = CmykToPdfColor(c, m, y, k);
             _stack.Current.StrokeColorSpace = null;
             _stack.Current.StrokeShadingPattern = null;
             _stack.Current.StrokeTilingPattern = null;
@@ -819,10 +903,19 @@ public static class DisplayListBuilder
             PdfColor color;
             if (space is not null && !space.IsPattern)
             {
-                // Convert through the resolved space (Separation/DeviceN tint
-                // transforms, Indexed lookup, ICCBased alternate, Lab, Cal*).
-                double[] rgb = space.ToRgb(components);
-                color = PdfColor.Rgb(rgb[0], rgb[1], rgb[2]);
+                if (space.Kind == ResolvedColorSpace.Family.DeviceCmyk && components.Length >= 4)
+                {
+                    // #61 cp3: DeviceCMYK converts through the output intent when the
+                    // document declares one (parity with the raster path), else naive.
+                    color = CmykToPdfColor(components[0], components[1], components[2], components[3]);
+                }
+                else
+                {
+                    // Convert through the resolved space (Separation/DeviceN tint
+                    // transforms, Indexed lookup, ICCBased alternate, Lab, Cal*).
+                    double[] rgb = space.ToRgb(components);
+                    color = PdfColor.Rgb(rgb[0], rgb[1], rgb[2]);
+                }
             }
             else
             {
@@ -836,7 +929,7 @@ public static class DisplayListBuilder
                         color = PdfColor.Rgb(components[0], components[1], components[2]);
                         break;
                     case 4:
-                        color = PdfColor.Cmyk(
+                        color = CmykToPdfColor(
                             components[0], components[1], components[2], components[3]);
                         break;
                     default:
@@ -1453,7 +1546,7 @@ public static class DisplayListBuilder
                 return new PageDisplayList(new List<RenderOp>(), 0, 0, 0);
             }
 
-            Builder sub = new Builder(_doc, _visibility);
+            Builder sub = new Builder(_doc, _visibility, AnnotationMode.View, _warnOnGraphicsStateDepth);
             sub._warned = _warned;
             sub._pageNumber = _pageNumber;
             sub._resources = type3.Resources ?? _resources;
@@ -1573,7 +1666,7 @@ public static class DisplayListBuilder
         public void ShowTextArray(IReadOnlyList<TextArrayElement> elements)
         {
             BuilderState s = _stack.Current;
-            if (s.FontKey is not null && s.Type3 is null && EncodingCMap(s.FontKey) is { IsVertical: true })
+            if (s.FontKey is not null && s.Type3 is null && IsVerticalFont(s.FontKey))
             {
                 // Vertical writing: a number moves the text down (§9.4.3).
                 foreach (TextArrayElement element in elements)
@@ -1708,7 +1801,7 @@ public static class DisplayListBuilder
                 groupResources = r;
             }
 
-            Builder sub = new Builder(_doc, _visibility);
+            Builder sub = new Builder(_doc, _visibility, AnnotationMode.View, _warnOnGraphicsStateDepth);
             sub._warned = _warned;
             sub._pageNumber = _pageNumber;
             sub._softMaskDepth = _softMaskDepth + 1;
@@ -1804,7 +1897,7 @@ public static class DisplayListBuilder
             PdfShading shading;
             try
             {
-                shading = PdfShading.Parse(shadingRef, _doc.Objects);
+                shading = PdfShading.Parse(shadingRef, _doc.Objects, CmykOutputIntent);
             }
             catch (ContentException ex)
             {
@@ -1818,6 +1911,10 @@ public static class DisplayListBuilder
                     && _doc.Objects.Resolve(tp ?? PdfNull.Value) is PdfInteger ti ? ti.Value : 0;
                 if (type is 1 or 4 or 5 or 6 or 7)
                 {
+                    IReadOnlyList<MeshTriangle>? meshTriangles =
+                        type is 4 or 5 or 6 or 7 && raw is PdfStream meshStream
+                            ? TessellateMesh(meshStream, ctm)
+                            : null;
                     Add(new ShadingOp
                     {
                         BlendMode = _stack.Current.BlendMode,
@@ -1828,6 +1925,7 @@ public static class DisplayListBuilder
                         ShadingType = type,
                         Shading = raw,
                         IsExpressible = false,
+                        MeshTriangles = meshTriangles,
                     });
                 }
 
@@ -1923,6 +2021,43 @@ public static class DisplayListBuilder
                     ShadingType = shading.IsRadial ? 3 : 2,
                     Shading = _doc.Objects.Resolve(shadingRef),
                 });
+            }
+        }
+
+        // 3.37.0 (SH-A): tessellates a mesh shading (types 4 to 7) into page-space
+        // triangles with flat vertex-averaged colours, via the shared PdfMeshShading
+        // parser, so SVG can draw it as filled polygons. Returns null when the mesh
+        // cannot be decoded (the op then stays a bare not-expressible shading).
+        private IReadOnlyList<MeshTriangle>? TessellateMesh(PdfStream stream, AffineMatrix ctm)
+        {
+            try
+            {
+                byte[] data = Chuvadi.Pdf.Rendering.Walking.ContentStreamLoader.Decode(stream);
+                PdfMeshShading? mesh = PdfMeshShading.Parse(stream.Dictionary, data, _doc.Objects, CmykOutputIntent);
+                if (mesh is null || mesh.Triangles.Count == 0)
+                {
+                    return null;
+                }
+
+                List<MeshTriangle> triangles = new List<MeshTriangle>(mesh.Triangles.Count);
+                foreach (PdfMeshShading.Triangle t in mesh.Triangles)
+                {
+                    (double ax, double ay) = ctm.Apply(t.A.X, t.A.Y);
+                    (double bx, double by) = ctm.Apply(t.B.X, t.B.Y);
+                    (double cx, double cy) = ctm.Apply(t.C.X, t.C.Y);
+                    (double ra, double ga, double ba) = mesh.VertexRgb(t.A.Components);
+                    (double rb, double gb, double bb) = mesh.VertexRgb(t.B.Components);
+                    (double rc, double gc, double bc) = mesh.VertexRgb(t.C.Components);
+                    triangles.Add(new MeshTriangle(
+                        ax, ay, bx, by, cx, cy,
+                        (ra + rb + rc) / 3.0, (ga + gb + gc) / 3.0, (ba + bb + bc) / 3.0));
+                }
+
+                return triangles;
+            }
+            catch (Exception ex) when (!PdfWorkScope.IsAbort(ex))
+            {
+                return null;
             }
         }
 
@@ -2148,7 +2283,7 @@ public static class DisplayListBuilder
                 return null;
             }
 
-            Builder sub = new Builder(_doc, _visibility);
+            Builder sub = new Builder(_doc, _visibility, AnnotationMode.View, _warnOnGraphicsStateDepth);
             sub._warned = _warned;
             sub._pageNumber = _pageNumber;
             sub._patternDepth = _patternDepth + 1;
@@ -2360,7 +2495,7 @@ public static class DisplayListBuilder
             if (s.FontKey is null) { return; }
             if (bytes.Length == 0) { return; }
 
-            if (s.Type3 is null && EncodingCMap(s.FontKey) is { IsVertical: true })
+            if (s.Type3 is null && IsVerticalFont(s.FontKey))
             {
                 EmitVerticalText(bytes, s);
                 return;
@@ -2835,6 +2970,42 @@ public static class DisplayListBuilder
 
         private readonly Dictionary<string, Chuvadi.Pdf.Fonts.PredefinedCMap?> _encodingCMapByKey = new Dictionary<string, Chuvadi.Pdf.Fonts.PredefinedCMap?>(StringComparer.Ordinal);
 
+        // Whether the font writes vertically (3.37.0, D-496 N-1a): a predefined
+        // vertical /Encoding CMap (Identity-V, UniJIS-UTF16-V and so on), OR an
+        // EMBEDDED CMap stream whose /WMode is 1. EncodingCMap only recognises
+        // the predefined case (a /Encoding name resolves to a PdfName); an
+        // embedded CMap stream resolves to a PdfStream and was missed, so the
+        // display list — and the RedactionVerifier that walks it — laid a
+        // vertical embedded-CMap run out horizontally, marched the surviving
+        // glyphs clear of the redaction box, and reported a real leak as clean.
+        // The embedded case is detected through the Fonts-layer PdfFont, whose
+        // IsVertical consults the embedded CMap's /WMode (D-496 N-1a).
+        private bool IsVerticalFont(string fontKey)
+        {
+            if (_verticalFontByKey.TryGetValue(fontKey, out bool cached))
+            {
+                return cached;
+            }
+
+            bool vertical = EncodingCMap(fontKey) is { IsVertical: true };
+            if (!vertical && ResolveFontDict(fontKey) is PdfDictionary font)
+            {
+                try
+                {
+                    vertical = GetOrBuildPdfFont(fontKey, font).IsVertical;
+                }
+                catch (System.Exception ex) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(ex))
+                {
+                    vertical = false;
+                }
+            }
+
+            _verticalFontByKey[fontKey] = vertical;
+            return vertical;
+        }
+
+        private readonly Dictionary<string, bool> _verticalFontByKey = new Dictionary<string, bool>(StringComparer.Ordinal);
+
         private FontWidths GetWidths(string fontKey)
         {
             if (_widthsByKey.TryGetValue(fontKey, out FontWidths? cached)) { return cached; }
@@ -3091,7 +3262,24 @@ public static class DisplayListBuilder
         // A depth guard stops cyclic references from recursing without bound.
         private void EmitFormXObject(PdfStream formStream)
         {
-            if (_formDepth >= MaxFormDepth) { return; }
+            if (_formDepth >= MaxFormDepth)
+            {
+                // H-9 (D-495): a form nested past the limit is not drawn; warn
+                // rather than drop it silently, as the raster sink already does.
+                // The SVG, text, text-run and search sinks all read this builder.
+                if (_doc.Objects.OnWarning is Action<PdfWarning> warn && _warned.Add("form depth"))
+                {
+                    warn(new PdfWarning(
+                        PdfWarningKind.ContentOperatorSkipped,
+                        _pageNumber,
+                        "form XObject",
+                        "a form XObject nested deeper than " + MaxFormDepth.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                        + " levels is not drawn."));
+                }
+
+                return;
+            }
+
             if (IsHiddenByEntry(formStream.Dictionary)) { return; }
 
             byte[] formContent;
@@ -3099,8 +3287,20 @@ public static class DisplayListBuilder
             {
                 formContent = ContentStreamLoader.Decode(formStream);
             }
-            catch (Exception abortCheck) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(abortCheck))
+            catch (Exception ex) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(ex))
             {
+                // H-10 (D-490): a form whose content stream cannot be decoded is
+                // dropped, but no longer silently — the SVG and text sinks (which
+                // read this builder) now report it, as the raster sink already did.
+                if (_doc.Objects.OnWarning is Action<PdfWarning> warn && _warned.Add("form damaged"))
+                {
+                    warn(new PdfWarning(
+                        PdfWarningKind.StreamDamaged,
+                        _pageNumber,
+                        "form XObject",
+                        "a form XObject's content stream could not be decoded (" + ex.Message + "); the form is not drawn."));
+                }
+
                 return;
             }
 
@@ -3297,6 +3497,55 @@ public static class DisplayListBuilder
             return copy;
         }
 
+        // Expands a packed single-channel soft mask (1/2/4/16 bpc, rows
+        // byte-aligned, MSB first) to one alpha byte per sample, scaled to
+        // 0..255 (H-3, D-490). Null when the packed data is too short.
+        private static byte[]? ExpandGrayMaskTo8(byte[] packed, int width, int height, int bpc)
+        {
+            int stride = bpc == 16 ? width * 2 : (((width * bpc) + 7) / 8);
+            if ((long)stride * height > packed.Length)
+            {
+                return null;
+            }
+
+            int max = bpc == 16 ? 65535 : (1 << bpc) - 1;
+            byte[] result = new byte[width * height];
+            for (int y = 0; y < height; y++)
+            {
+                long rowBit = (long)y * stride * 8;
+                for (int x = 0; x < width; x++)
+                {
+                    long bitPos = rowBit + ((long)x * bpc);
+                    int sample;
+                    if (bpc == 16)
+                    {
+                        int bi = (int)(bitPos >> 3);
+                        sample = (bi + 1) < packed.Length ? (packed[bi] << 8) | packed[bi + 1] : 0;
+                    }
+                    else if (bpc == 8)
+                    {
+                        int bi = (int)(bitPos >> 3);
+                        sample = bi < packed.Length ? packed[bi] : 0;
+                    }
+                    else
+                    {
+                        sample = 0;
+                        for (int i = 0; i < bpc; i++)
+                        {
+                            long p = bitPos + i;
+                            int byteIndex = (int)(p >> 3);
+                            int bit = byteIndex < packed.Length ? (packed[byteIndex] >> (7 - (int)(p & 7))) & 1 : 0;
+                            sample = (sample << 1) | bit;
+                        }
+                    }
+
+                    result[(y * width) + x] = (byte)(max > 0 ? sample * 255 / max : 0);
+                }
+            }
+
+            return result;
+        }
+
         private void EmitImage(PdfStream stream, BuilderState s)
         {
             int width = IntOf(stream.Dictionary, "Width", 0);
@@ -3326,6 +3575,19 @@ public static class DisplayListBuilder
                 // before it ([/FlateDecode /DCTDecode]) are decoded first;
                 // before, such an image was taken as raw data and left out.
                 format = ImageFormat.Jpeg;
+                try { pixelData = CodecBytes(stream); }
+                catch (Exception abortCheck) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(abortCheck)) { return; }
+            }
+            else if (filterName == "JPXDecode")
+            {
+                // H-1 (D-490) / N-2 (D-495): a JPEG 2000 image. The shared raster
+                // decoder (ImageDecoding, used by the SVG, WPF and print/vector
+                // sinks) decodes it from DecodeSource. The op carries the codec
+                // bytes but is tagged ImageFormat.Jpx — NOT Raw — so no sink's fast
+                // path can mistake the codestream for raw samples and paint colour
+                // noise (the D-490 re-issue did, because the JPX bytes were labelled
+                // Raw and only short buffers were rejected).
+                format = ImageFormat.Jpx;
                 try { pixelData = CodecBytes(stream); }
                 catch (Exception abortCheck) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(abortCheck)) { return; }
             }
@@ -3370,13 +3632,24 @@ public static class DisplayListBuilder
                 int smHeight = IntOf(smStream.Dictionary, "Height", 0);
                 int smBpc = IntOf(smStream.Dictionary, "BitsPerComponent", 8);
 
-                if (smWidth > 0 && smHeight > 0 && smBpc == 8)
+                if (smWidth > 0 && smHeight > 0 && smBpc is 1 or 2 or 4 or 8 or 16)
                 {
                     try
                     {
-                        byte[] smPixels = ExtractLastFilterName(smStream.Dictionary) == "DCTDecode"
+                        bool smJpeg = ExtractLastFilterName(smStream.Dictionary) == "DCTDecode";
+                        byte[] smPixels = smJpeg
                             ? JpegRgbSamples.Gray(CodecBytes(smStream), smWidth, smHeight) ?? Array.Empty<byte>()
                             : ContentStreamLoader.Decode(smStream, _doc.Objects);
+
+                        // H-3 (D-490): expand a 1/2/4/16-bpc raw mask to one alpha
+                        // byte per sample so the SVG/WPF fast paths carry it; a
+                        // JPEG-decoded mask is already 8-bit. Before, a non-8-bpc
+                        // soft mask was ignored and the image drew opaque.
+                        if (!smJpeg && smBpc != 8)
+                        {
+                            smPixels = ExpandGrayMaskTo8(smPixels, smWidth, smHeight, smBpc) ?? Array.Empty<byte>();
+                        }
+
                         if (smPixels.Length >= smWidth * smHeight)
                         {
                             if (IsDecodeInverted(smStream.Dictionary))
@@ -3427,6 +3700,19 @@ public static class DisplayListBuilder
                 }
             }
 
+            double[]? decodeArray = ReadDecodeArray(stream.Dictionary);
+
+            // N-2 (D-495): a sink may interpret PixelData as raw samples ONLY when
+            // they are genuine 8-bit device samples. An Indexed image has already
+            // been expanded to DeviceRGB (honouring /Decode on the indices); a
+            // direct DeviceGray/RGB/CMYK image with no /Decode is raw device data.
+            // Everything else — a non-device space collapsed to DeviceRgb by
+            // ExtractColorSpace, a /Decode array, or a codec — must be decoded
+            // through ImageDecoding, so the fast path is marked unsafe here.
+            bool rawFastPathSafe = format == ImageFormat.Raw && bpc == 8
+                && (indexSamples is not null
+                    || (decodeArray is null && IsDirectDeviceColorSpace(stream.Dictionary)));
+
             Add(new ImageOp
             {
                 BlendMode = _stack.Current.BlendMode,
@@ -3446,7 +3732,8 @@ public static class DisplayListBuilder
                 Source = _drawingInlineImage ? null : stream,
                 DecodeSource = stream,
                 DecodeObjects = _doc.Objects,
-                Decode = ReadDecodeArray(stream.Dictionary),
+                Decode = decodeArray,
+                RawFastPathSafe = rawFastPathSafe,
                 IccProfileStream = FindIccProfile(stream.Dictionary),
                 JpegColorTransform = format == ImageFormat.Jpeg ? JpegInfo.ReadTransform(pixelData) : JpegColorTransform.None,
                 JpegComponents = format == ImageFormat.Jpeg ? JpegInfo.ReadComponents(pixelData) : 0,
@@ -3552,6 +3839,65 @@ public static class DisplayListBuilder
 
             bool onePaints = IsDecodeInverted(stream.Dictionary);
             (double fr, double fg, double fb) = s.FillColor.ToSrgb();
+
+            // H-7 (D-495): an image mask filled with a shading pattern is composited
+            // PER PIXEL — each painted pixel takes the shading's colour at that
+            // pixel's position, so an axial gradient shows through the mask (not a
+            // single representative colour). A radial or other shading still uses
+            // its mid-axis colour (bounded), and a tiling pattern is warned.
+            byte[]? axialSamples = null; // 256 pre-sampled RGB triples along the axis
+            double axOx = 0, axOy = 0, axVx = 0, axVy = 0, axLenSq = 1;
+            if (s.FillShadingPattern is not null)
+            {
+                try
+                {
+                    PdfShading shadingFill = PdfShading.Parse(s.FillShadingPattern, _doc.Objects, CmykOutputIntent);
+                    if (shadingFill.IsAxial && shadingFill.Coords.Length >= 4)
+                    {
+                        (axOx, axOy) = s.FillPatternMatrix.Apply(shadingFill.Coords[0], shadingFill.Coords[1]);
+                        (double ax1, double ay1) = s.FillPatternMatrix.Apply(shadingFill.Coords[2], shadingFill.Coords[3]);
+                        axVx = ax1 - axOx;
+                        axVy = ay1 - axOy;
+                        axLenSq = (axVx * axVx) + (axVy * axVy);
+                        if (axLenSq > 1e-9)
+                        {
+                            axialSamples = new byte[256 * 3];
+                            for (int i = 0; i < 256; i++)
+                            {
+                                double t = i / 255.0;
+                                double sd = shadingFill.DomainStart + (t * (shadingFill.DomainEnd - shadingFill.DomainStart));
+                                (double cr, double cg, double cb) = shadingFill.EvaluateRgb(sd);
+                                axialSamples[i * 3] = (byte)Math.Round(Math.Clamp(cr, 0, 1) * 255);
+                                axialSamples[(i * 3) + 1] = (byte)Math.Round(Math.Clamp(cg, 0, 1) * 255);
+                                axialSamples[(i * 3) + 2] = (byte)Math.Round(Math.Clamp(cb, 0, 1) * 255);
+                            }
+                        }
+                        else
+                        {
+                            (fr, fg, fb) = shadingFill.EvaluateRgb(0.5);
+                        }
+                    }
+                    else
+                    {
+                        (fr, fg, fb) = shadingFill.EvaluateRgb(0.5);
+                    }
+                }
+                catch (Exception ex) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(ex))
+                {
+                    // Keep the solid fill colour when the shading cannot be read.
+                }
+            }
+            else if (s.FillTilingPattern is not null
+                && _doc.Objects.OnWarning is Action<PdfWarning> warn
+                && _warned.Add("stencil tiling pattern"))
+            {
+                warn(new PdfWarning(
+                    PdfWarningKind.ContentOperatorSkipped,
+                    _pageNumber,
+                    "image mask",
+                    "an image mask filled with a tiling pattern is drawn in a flat colour, not the pattern."));
+            }
+
             byte r = (byte)Math.Round(Math.Clamp(fr, 0, 1) * 255);
             byte g = (byte)Math.Round(Math.Clamp(fg, 0, 1) * 255);
             byte b = (byte)Math.Round(Math.Clamp(fb, 0, 1) * 255);
@@ -3566,9 +3912,27 @@ public static class DisplayListBuilder
                     int bit = (bits[rowStart + (x >> 3)] >> (7 - (x & 7))) & 1;
                     bool paint = onePaints ? bit == 1 : bit == 0;
                     int p = (y * width) + x;
-                    rgb[p * 3] = r;
-                    rgb[(p * 3) + 1] = g;
-                    rgb[(p * 3) + 2] = b;
+                    if (axialSamples is not null)
+                    {
+                        // The pixel's page-space position: the unit square (row 0
+                        // top) through the image CTM; project it onto the gradient
+                        // axis (both in page space) to get the shading parameter.
+                        double u = (x + 0.5) / width;
+                        double v = 1.0 - ((y + 0.5) / height);
+                        (double pxg, double pyg) = s.Ctm.Apply(u, v);
+                        double t = (((pxg - axOx) * axVx) + ((pyg - axOy) * axVy)) / axLenSq;
+                        int idx = (int)Math.Round(Math.Clamp(t, 0, 1) * 255);
+                        rgb[p * 3] = axialSamples[idx * 3];
+                        rgb[(p * 3) + 1] = axialSamples[(idx * 3) + 1];
+                        rgb[(p * 3) + 2] = axialSamples[(idx * 3) + 2];
+                    }
+                    else
+                    {
+                        rgb[p * 3] = r;
+                        rgb[(p * 3) + 1] = g;
+                        rgb[(p * 3) + 2] = b;
+                    }
+
                     alpha[p] = paint ? (byte)255 : (byte)0;
                 }
             }
@@ -3594,6 +3958,7 @@ public static class DisplayListBuilder
                 Decode = ReadDecodeArray(stream.Dictionary),
                 IsStencilMask = true,
                 StencilColor = s.FillColor,
+                RawFastPathSafe = true,
             });
         }
 
@@ -3822,6 +4187,27 @@ public static class DisplayListBuilder
             }
 
             return items;
+        }
+
+        // N-2 (D-495): whether /ColorSpace is a direct DeviceGray/RGB/CMYK name
+        // (or its inline-image abbreviation). Only then are an image's raw samples
+        // genuine device data a sink may fast-path; an array space (ICCBased, Lab,
+        // Cal*, Separation, DeviceN, Indexed) is not — ExtractColorSpace collapses
+        // those to DeviceRgb, which a fast path would then misread.
+        private bool IsDirectDeviceColorSpace(PdfDictionary d)
+        {
+            if (!d.TryGetValue(PdfName.Intern("ColorSpace"), out PdfPrimitive? cs))
+            {
+                return false;
+            }
+
+            return _doc.Objects.Resolve(cs) is PdfName n && n.Value switch
+            {
+                "DeviceGray" or "G" => true,
+                "DeviceRGB" or "RGB" => true,
+                "DeviceCMYK" or "CMYK" => true,
+                _ => false,
+            };
         }
 
         private static PdfColorSpace ExtractColorSpace(PdfDictionary d)

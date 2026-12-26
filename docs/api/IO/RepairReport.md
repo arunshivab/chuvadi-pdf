@@ -82,6 +82,14 @@ bool TruncationDetected
 
 True when the input appeared truncated (trailing content was missing).
 
+### `SignatureRefused`
+
+```csharp
+bool SignatureRefused
+```
+
+True when the recovered document carried a digital signature and repair was not opted in to invalidate it, so <b>no output was written</b> (`OutputByteCount` is 0) and `Repaired` is false. Call `PdfRepairer.Repair(System.IO.Stream, System.IO.Stream, bool)` with `allowSignatureInvalidation: true` to repair it anyway, producing a file whose signature no longer verifies — the signature dictionary is still written, but over a byte range the rewrite has changed (3.37.0, D-632, F-2).
+
 ### `OriginalByteCount`
 
 ```csharp

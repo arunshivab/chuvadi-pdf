@@ -10,6 +10,7 @@ using System.IO;
 using System.Text;
 using Chuvadi.Pdf.Authoring;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.IO;
 using Chuvadi.Pdf.Objects;
@@ -34,6 +35,10 @@ namespace Chuvadi.Pdf.Operations;
 /// </remarks>
 public sealed class PageComposer
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public void Write(Stream output, EncryptionOptions? encryption) => Write(output, encryption, null);
+
     private readonly List<TargetPage> _pages = new List<TargetPage>();
     private readonly List<PdfDocument> _sourceDocs = new List<PdfDocument>();
 
@@ -171,7 +176,13 @@ public sealed class PageComposer
     /// </summary>
     /// <param name="output">The stream to write to.</param>
     /// <param name="encryption">The encryption options, or null for no encryption.</param>
-    public void Write(Stream output, EncryptionOptions? encryption)
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="Chuvadi.Pdf.Documents.PdfDocument.CaptureEncryptionLock"/>) to
+    /// keep its encryption on the output (3.37.0, D-421); null writes the output
+    /// unencrypted, as before. Mutually exclusive with <paramref name="encryption"/>.
+    /// </param>
+    public void Write(Stream output, EncryptionOptions? encryption, SourceEncryptionLock? preserveEncryption = null)
     {
         ArgumentNullException.ThrowIfNull(output);
 
@@ -338,7 +349,7 @@ public sealed class PageComposer
         PdfDictionary trailer = new PdfDictionary();
         trailer.Set(PdfName.Root, new PdfReference(catalogId));
 
-        PdfWriter.Write(output, allObjects, trailer, encryption);
+        PdfWriter.Write(output, allObjects, trailer, encryption, preserveEncryption: preserveEncryption);
     }
 
     private int SourceDocIndex(PdfDocument source)

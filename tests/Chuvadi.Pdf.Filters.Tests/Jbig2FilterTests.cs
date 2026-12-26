@@ -74,13 +74,21 @@ public sealed class Jbig2FilterTests
     }
 
     [Fact]
-    public void Decode_MmrGenericRegion_IsRejectedClearly()
+    public void Decode_MmrGenericRegion_DecodesThroughTheG4Decoder()
     {
-        Jbig2Bitmap source = PatternBitmap(16, 16, 1);
-        byte[] stream = BuildGenericRegionStream(source, 0, tpgdon: false, forceMmr: true);
+        // A 16 x 16 all-white bitmap MMR (T.6 Group 4) coded: an all-white row
+        // against an all-white reference is a single vertical-0 code ("1" bit), so
+        // sixteen rows are sixteen 1-bits = 0xFF 0xFF. Exercises the MMR generic-region
+        // path end to end (no AT pixels, G4 decode, unpack, composite). Real-image
+        // pixel-exact coverage is the F01_200_TT9 conformance stream.
+        byte[] g4 = new byte[] { 0xFF, 0xFF };
+        byte[] stream = BuildMmrGenericRegionStream(16, 16, g4);
 
-        Action act = () => new Jbig2Decoder().Decode(stream, null);
-        act.Should().Throw<FilterException>().WithMessage("*MMR*");
+        Jbig2Bitmap page = new Jbig2Decoder().Decode(stream, null);
+
+        page.Width.Should().Be(16);
+        page.Height.Should().Be(16);
+        page.Data.Should().OnlyContain(pixel => pixel == 0);
     }
 
     [Fact]
@@ -115,7 +123,7 @@ public sealed class Jbig2FilterTests
     }
 
     private static byte[] BuildGenericRegionStream(
-        Jbig2Bitmap source, int template, bool tpgdon, bool forceMmr = false)
+        Jbig2Bitmap source, int template, bool tpgdon)
     {
         TemplatePixel[] at = GenericRegion.DefaultAt(template);
         byte[] coded = GenericRegion.Encode(source, template, at, tpgdon);
@@ -127,7 +135,7 @@ public sealed class Jbig2FilterTests
         WriteUInt32(regionData, 0);                    // region Y
         regionData.Add(0x00);                          // region flags: combine OR
 
-        int genericFlags = (forceMmr ? 0x01 : 0x00) | (template << 1) | (tpgdon ? 0x08 : 0x00);
+        int genericFlags = (template << 1) | (tpgdon ? 0x08 : 0x00);
         regionData.Add((byte)genericFlags);
 
         foreach (TemplatePixel pixel in at)
@@ -138,6 +146,27 @@ public sealed class Jbig2FilterTests
 
         regionData.AddRange(coded);
 
+        return WrapGenericRegionSegment(regionData);
+    }
+
+    // Builds an immediate generic-region segment whose bitmap is MMR (T.6) coded: the
+    // MMR flag is set and no adaptive-template pixels are present (§7.4.6.3).
+    private static byte[] BuildMmrGenericRegionStream(int width, int height, byte[] g4)
+    {
+        List<byte> regionData = new List<byte>();
+        WriteUInt32(regionData, (uint)width);   // region width
+        WriteUInt32(regionData, (uint)height);  // region height
+        WriteUInt32(regionData, 0);             // region X
+        WriteUInt32(regionData, 0);             // region Y
+        regionData.Add(0x00);                   // region flags: combine OR
+        regionData.Add(0x01);                   // generic flags: MMR = 1
+        regionData.AddRange(g4);
+
+        return WrapGenericRegionSegment(regionData);
+    }
+
+    private static byte[] WrapGenericRegionSegment(List<byte> regionData)
+    {
         List<byte> stream = new List<byte>();
         WriteUInt32(stream, 0);                          // segment number
         stream.Add(0x26);                                // flags: type 38, 1-byte page assoc

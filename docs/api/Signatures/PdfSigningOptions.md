@@ -98,6 +98,14 @@ LtvOptions? LtvOptions
 
 When non-null, validation material is embedded in a `/DSS` dictionary (ISO 32000-2 §12.8.4.3) so that the signature can be validated offline at any time after signing — Long-Term Validation (LTV).
 
+### `PreserveEncryption`
+
+```csharp
+SourceEncryptionLock? PreserveEncryption
+```
+
+A lock captured from an encrypted source (`Chuvadi.Pdf.Documents.PdfDocument.CaptureEncryptionLock`) to keep its encryption on the signed output (3.37.0, D-421).
+
 ---
 
 _Source: [`src/Chuvadi.Pdf.Signatures/Signing/PdfSigningOptions.cs`](../../../src/Chuvadi.Pdf.Signatures/Signing/PdfSigningOptions.cs)_

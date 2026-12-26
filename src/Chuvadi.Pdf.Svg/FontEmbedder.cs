@@ -74,6 +74,52 @@ namespace Chuvadi.Pdf.Svg;
 /// </remarks>
 internal static class FontEmbedder
 {
+    // N-3 (D-495): returns the decoded sfnt (TrueType or OpenType) font program
+    // for fontDict, or null when there is none or it is a bare CFF (/Type1C,
+    // /CIDFontType0C) the glyph-outline renderer cannot open directly. Used to
+    // draw an unmapped glyph by its outline rather than as a replacement char.
+    internal static byte[]? TryGetSfntProgram(PdfDictionary fontDict, IPdfObjectResolver resolver)
+    {
+        ArgumentNullException.ThrowIfNull(fontDict);
+        ArgumentNullException.ThrowIfNull(resolver);
+
+        PdfDictionary? descendant = ResolveDescendant(fontDict, resolver);
+        PdfDictionary? descriptor = ResolveFontDescriptor(fontDict, descendant, resolver);
+        if (descriptor is null)
+        {
+            return null;
+        }
+
+        PdfStream? program = null;
+        if (descriptor.TryGetValue(PdfName.Intern("FontFile2"), out PdfPrimitive? ff2)
+            && resolver.Resolve(ff2) is PdfStream ff2Stream)
+        {
+            program = ff2Stream;
+        }
+        else if (descriptor.TryGetValue(PdfName.Intern("FontFile3"), out PdfPrimitive? ff3)
+            && resolver.Resolve(ff3) is PdfStream ff3Stream
+            && ff3Stream.Dictionary.TryGetValue(PdfName.Intern("Subtype"), out PdfPrimitive? sub)
+            && sub is PdfName subName && subName.Value == "OpenType")
+        {
+            program = ff3Stream;
+        }
+
+        if (program is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            byte[] bytes = StreamDecoder.Decode(program);
+            return bytes.Length > 0 ? bytes : null;
+        }
+        catch (Exception abortCheck) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(abortCheck))
+        {
+            return null;
+        }
+    }
+
     /// <summary>
     /// Attempts to extract <paramref name="fontDict"/>'s embedded font program
     /// and register it as a CSS <c>@font-face</c> rule on

@@ -20,6 +20,11 @@ public static class PdfPageExtensions
     public static PageDisplayList BuildDisplayList(this PdfDocument document, int pageIndex)
     {
         ArgumentNullException.ThrowIfNull(document);
+
+        // 3.37.0 (D-434, Tier 0 / IO-03): honour the document's PdfLimits on this
+        // reading path too, as SvgRenderer does, so a crafted page cannot exhaust
+        // memory here while rendering/SVG are already guarded.
+        using Chuvadi.Pdf.Primitives.PdfWorkScope scope = Chuvadi.Pdf.Primitives.PdfWorkScope.Enter(document.Objects.Limits, onWarning: document.Objects.OnWarning);
         return DisplayListBuilder.Build(document, pageIndex);
     }
 
@@ -53,7 +58,20 @@ public static class PdfPageExtensions
     public static IReadOnlyList<TextRun> GetTextRuns(this PdfDocument document, int pageIndex)
     {
         ArgumentNullException.ThrowIfNull(document);
-        PageDisplayList list = DisplayListBuilder.Build(document, pageIndex);
+
+        // 3.37.0 (D-434, Tier 0 / IO-03): GetTextRuns (and DocumentSearch, which
+        // builds on it) did not enter a work scope, so the shared walker's limit
+        // checks were dormant here and a crafted page took gigabytes. Enter the
+        // document's limits, as SvgRenderer does.
+        using Chuvadi.Pdf.Primitives.PdfWorkScope scope = Chuvadi.Pdf.Primitives.PdfWorkScope.Enter(document.Objects.Limits, onWarning: document.Objects.OnWarning);
+        // A2 (D-815): warn and keep extracting past the graphics-state depth limit,
+        // as the raster/SVG render path does (and DocumentSearch, which builds on
+        // this), rather than throwing. The full overload carries the same defaults
+        // the two-argument Build uses (the page's own optional-content visibility,
+        // AnnotationMode.View) so only the depth policy changes.
+        PageDisplayList list = DisplayListBuilder.Build(
+            document, pageIndex, document.Pages[pageIndex].OptionalContent, AnnotationMode.View,
+            flattenTransforms: false, warnOnGraphicsStateDepth: true);
         return TextRunExtractor.Extract(list);
     }
 

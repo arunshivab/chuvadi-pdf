@@ -194,7 +194,13 @@ public static class PdfRenderExtensions
     {
         ArgumentNullException.ThrowIfNull(document);
         ValidatePageIndex(document, pageIndex);
-        PageRasterizer rasterizer = new PageRasterizer(document.Objects, new RenderOptions { Dpi = dpi });
+        PageRasterizer rasterizer = new PageRasterizer(
+            document.Objects,
+            new RenderOptions
+            {
+                Dpi = dpi,
+                CmykOutputIntent = Chuvadi.Pdf.Content.OutputIntentCmyk.Resolve(document.CmykOutputIntentProfile, document.Objects),
+            });
         PixelBuffer buffer = rasterizer.Rasterize(document.Pages[pageIndex]);
         return new ImageFrame(buffer, ImageColorFormat.Rgb24);
     }

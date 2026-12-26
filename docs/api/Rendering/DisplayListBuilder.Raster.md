@@ -23,6 +23,16 @@ The builder is renderer-neutral. It walks the PDF operator stream once, maintain
 __static__
 
 ```csharp
+static PageDisplayList Build(PdfPage page, PdfObjectStore objects, OptionalContentVisibility optionalContent, AnnotationMode annotations, double hintingScale, bool lightHinting, bool autohintFallback) => Build(page, objects, optionalContent, annotations, hintingScale, lightHinting, autohintFallback, false, null, null)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `Build`
+
+__static__
+
+```csharp
 static PageDisplayList Build(PdfPage page, PdfObjectStore objects, double hintingScale = 0.0, bool lightHinting = false, bool autohintFallback = true)
 ```
 
@@ -64,7 +74,7 @@ Interprets a page's content with an explicit layer visibility: content in hidden
 __static__
 
 ```csharp
-static PageDisplayList Build(PdfPage page, PdfObjectStore objects, OptionalContentVisibility optionalContent, AnnotationMode annotations, double hintingScale = 0.0, bool lightHinting = false, bool autohintFallback = true)
+static PageDisplayList Build(PdfPage page, PdfObjectStore objects, OptionalContentVisibility optionalContent, AnnotationMode annotations, double hintingScale = 0.0, bool lightHinting = false, bool autohintFallback = true, bool viewerStyleStreamJoin = false, ResolvedColorSpace? cmykOutputIntent = null, Chuvadi.Pdf.Fonts.Rendering.FallbackFont? cjkFallback = null)
 ```
 
 Builds a page's display list with explicit layer visibility and an `AnnotationMode` (3.31): `AnnotationMode.Print` draws what prints (the Print flag decides), `AnnotationMode.FormFieldsOnly` only the form fields, and `AnnotationMode.None` no annotations.
@@ -78,6 +88,9 @@ Builds a page's display list with explicit layer visibility and an `AnnotationMo
 - `hintingScale` — Device scale (DPI/72) for grid-fitting; 0 disables hinting.
 - `lightHinting` — When true, grid-fit the Y axis only.
 - `autohintFallback` — When true, fonts with no hinting programs are autohinted.
+- `viewerStyleStreamJoin` — When `true`, the page's content streams are joined without the §7.8.2 whitespace separator (matching Poppler for a string split across streams); default `false` is spec-correct (3.37.0, backlog #73).
+- `cmykOutputIntent` — The document's CMYK output-intent colour space, used to convert DeviceCMYK vector fills/strokes/glyphs through a profile (3.37.0, #61); null keeps the naive path. ICCBased /N 4 fills always use their own profile regardless.
+- `cjkFallback` — A caller-supplied fallback face for code points the resolved font has no glyph for, chiefly non-embedded CJK (3.37.0, #69); null draws nothing for such code points, as before.
 
 **Returns:** The page's display list. <exception cref="ArgumentNullException">An argument is null.</exception>
 

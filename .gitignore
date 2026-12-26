@@ -90,5 +90,12 @@ commitmsg.txt
 # Local-only reference files (kept on Arun's machine, not published)
 /Intercom_Directory_v1.pdf
 
+# TEST-ONLY data supplied out-of-band, never committed or bundled: licensed
+# third-party colour profiles (e.g. the ECI ISO Coated v2 CMYK profile) and the
+# before/after PNGs generated from them. See
+# tests/Chuvadi.Pdf.Rendering.Tests/IccRealisticCmyk-README.md.
+/test-assets/
+icc-realistic-cmyk-*.png
+
 # ── Chuvadi.Fonts local feed (build/fetch-fonts.ps1, D-147) ─────────────────
 /.fonts-feed/

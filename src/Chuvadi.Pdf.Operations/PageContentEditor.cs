@@ -8,6 +8,7 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.IO;
 using Chuvadi.Pdf.Objects;
@@ -115,7 +116,7 @@ internal sealed class PageContentEditor
         return edit;
     }
 
-    internal void Write(Stream output)
+    internal void Write(Stream output, SourceEncryptionLock? preserveEncryption = null)
     {
         List<PdfIndirectObject> allObjects = new List<PdfIndirectObject>();
         HashSet<int> modifiedPageNumbers = new HashSet<int>();
@@ -145,7 +146,7 @@ internal sealed class PageContentEditor
 
         allObjects.AddRange(_extraObjects);
 
-        PdfWriter.Write(output, allObjects, BuildTrailer());
+        PdfWriter.Write(output, allObjects, BuildTrailer(), null, preserveEncryption: preserveEncryption);
     }
 
     private PdfDictionary BuildModifiedPage(PdfPage page, PageEdit edit)

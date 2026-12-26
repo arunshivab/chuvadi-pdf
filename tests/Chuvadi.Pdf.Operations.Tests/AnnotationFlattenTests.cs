@@ -224,41 +224,89 @@ public sealed class AnnotationFlattenTests
     public void Default_DropsOrphanedAppearanceStreams()
     {
         // After flattening, the widget annotation's /Annots reference is removed.
-        // Its appearance stream (the widget-AP object) becomes unreachable from the
-        // page graph and must not be carried into the output. Every object the
-        // writer emits should be reachable from the catalog.
+        // Its appearance stream (the widget-AP object) becomes unreachable from
+        // the trailer graph and must not be carried into the output. Every object
+        // the writer emits should be reachable from the trailer (/Root + /Info).
         byte[] output = Flatten(BuildFixture(), AnnotationFlattenOptions.Default);
 
+        // D-501 §A / D-508 F-1: the object list comes from PdfFileOracle (xref +
+        // raw scan of the whole file), not the lazy doc.Objects set, so a stray
+        // object can actually be seen and fail the check. Reachability is taken
+        // from the TRAILER, matching PdfWriter.KeepReachableFromTrailer — the GC
+        // the flatten/write path now runs. The earlier D-507 "object 11 orphan"
+        // was a false positive: object 11 was the /Info dictionary, reached only
+        // via the trailer, which the catalog-only walk failed to follow. With the
+        // trailer walk the flattener's output is clean: the real orphans (the dead
+        // widget, its /AP stream and the dropped AcroForm) are gone, and nothing
+        // unreachable survives.
         using MemoryStream ms = new MemoryStream(output);
         using PdfDocument doc = PdfDocument.Open(ms, leaveOpen: true);
-
         HashSet<int> reachable = CollectReachable(doc);
 
-        foreach (PdfIndirectObject obj in doc.Objects.Objects)
+        System.Collections.Generic.List<int> unreachable = new();
+        foreach (Chuvadi.Pdf.TestSupport.OracleObject obj in Chuvadi.Pdf.TestSupport.PdfFileOracle.Read(output).Objects)
         {
-            reachable.Should().Contain(
-                obj.Id.ObjectNumber,
-                "object {0} is present in the output and must be reachable from the catalog",
-                obj.Id.ObjectNumber);
+            if (obj.Number > 0 && !reachable.Contains(obj.Number))
+            {
+                unreachable.Add(obj.Number);
+            }
         }
+
+        unreachable.Should().BeEmpty(
+            "every object carried into the flattened output must be reachable from the trailer; "
+            + "an orphaned appearance stream must be dropped");
+    }
+
+    [Fact]
+    public void OrphanCheck_DetectsAnInjectedOrphan_PositiveControl()
+    {
+        // Positive control (D-501 §A): the reachability oracle must actually
+        // catch an unreachable object. Inject one into a valid flattened file
+        // and confirm it is reported, so the check above cannot pass vacuously.
+        byte[] output = Flatten(BuildFixture(), AnnotationFlattenOptions.Default);
+        byte[] withOrphan = AppendOrphanObject(output);
+
+        using MemoryStream ms = new MemoryStream(withOrphan);
+        using PdfDocument doc = PdfDocument.Open(ms, leaveOpen: true);
+        HashSet<int> reachable = CollectReachable(doc);
+
+        bool sawUnreachable = false;
+        foreach (Chuvadi.Pdf.TestSupport.OracleObject obj in Chuvadi.Pdf.TestSupport.PdfFileOracle.Read(withOrphan).Objects)
+        {
+            if (obj.Number > 0 && !reachable.Contains(obj.Number))
+            {
+                sawUnreachable = true;
+            }
+        }
+
+        sawUnreachable.Should().BeTrue("the oracle must detect an object unreachable from the catalog");
+    }
+
+    // Appends an unreferenced indirect object after the file. The oracle's raw
+    // "N G obj … endobj" scan sees it (as a RawOnly object) even without an
+    // xref entry, while the catalog graph does not reach it.
+    private static byte[] AppendOrphanObject(byte[] pdf)
+    {
+        int newObjNum = 9000;
+        string append = "\n" + newObjNum.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            + " 0 obj\n<< /Type /OrphanMarker >>\nendobj\n";
+        byte[] appendBytes = Encoding.Latin1.GetBytes(append);
+        byte[] result = new byte[pdf.Length + appendBytes.Length];
+        System.Buffer.BlockCopy(pdf, 0, result, 0, pdf.Length);
+        System.Buffer.BlockCopy(appendBytes, 0, result, pdf.Length, appendBytes.Length);
+        return result;
     }
 
     private static HashSet<int> CollectReachable(PdfDocument doc)
     {
         HashSet<int> visited = new HashSet<int>();
-        PdfDictionary catalog = doc.Catalog;
 
-        // Mark the catalog's own number, then walk its references.
-        foreach (PdfIndirectObject obj in doc.Objects.Objects)
-        {
-            if (ReferenceEquals(obj.Value, catalog))
-            {
-                visited.Add(obj.Id.ObjectNumber);
-                break;
-            }
-        }
-
-        VisitReachable(doc.Objects, catalog, visited);
+        // Reachability is defined from the trailer (/Root and /Info), exactly as
+        // the writer's GC (PdfWriter.KeepReachableFromTrailer) defines it. Walking
+        // from the catalog alone would miss the /Info dictionary — reached only
+        // through the trailer — and mis-flag it as an orphan (the D-507
+        // "object 11" false positive; object 11 was /Info, legitimately kept).
+        VisitReachable(doc.Objects, doc.Trailer, visited);
         return visited;
     }
 

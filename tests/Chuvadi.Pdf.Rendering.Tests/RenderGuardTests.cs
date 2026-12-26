@@ -5,7 +5,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -23,22 +22,73 @@ namespace Chuvadi.Pdf.Rendering.Tests;
 public sealed class RenderGuardTests
 {
     [Fact]
-    public async Task Rasterize_StopsSoonAfterCancellation()
+    public void Rasterize_StopsWhenCancelledFromInsideTheRender()
     {
-        // 200,000 full-page fills: seconds of work at 150 DPI.
-        using PdfDocument doc = Open(Repeat("0 0 400 400 re f\n", 200_000));
-        PageRasterizer rasterizer = new PageRasterizer(doc.Objects, new RenderOptions { Dpi = 150 });
-        using CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
+        // 25,000 fills, an image the renderer must skip with a warning, 25,000
+        // more fills. The warning is raised on the render thread while the page is
+        // being processed, after the render has started, and its handler cancels
+        // the token. So the cancellation provably arrives mid-render, at a fixed
+        // point in the operator stream, with no timer and no second thread. Only a
+        // poll AFTER that point can stop the render; the entry check cannot,
+        // because the token is live (not cancelled) when the render begins. With
+        // every mid-render check removed, Rasterize returns a buffer and this
+        // fails. This replaces the 3.37.0 cp4 version, which (as the cp4 check
+        // found, D-707) cancelled before the render started and so only exercised
+        // the entry check; it needs no wall-clock time (D-715, 3.37.0 cp6).
+        string fills = Repeat("0 0 1 1 re f\n", 25_000);
+        using CancellationTokenSource cts = new CancellationTokenSource();
+        int warnings = 0;
+        using PdfDocument doc = OpenWithImage(fills + "q 10 0 0 10 0 0 cm /Im0 Do Q\n" + fills, _ =>
+        {
+            warnings++;
+            cts.Cancel();
+        });
+        PageRasterizer rasterizer = new PageRasterizer(doc.Objects, new RenderOptions { Dpi = 72 });
 
-        Stopwatch watch = Stopwatch.StartNew();
-        Task render = Task.Run(() => rasterizer.Rasterize(doc.Pages[0], cts.Token));
-        Task finished = await Task.WhenAny(render, Task.Delay(TimeSpan.FromSeconds(20)));
-        watch.Stop();
+        Action render = () => rasterizer.Rasterize(doc.Pages[0], cts.Token);
 
-        finished.Should().BeSameAs(render, "the render must stop");
-        Func<Task> outcome = () => render;
-        await outcome.Should().ThrowAsync<OperationCanceledException>();
-        watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(1.5));
+        cts.IsCancellationRequested.Should().BeFalse("the token is live when the render starts");
+        render.Should().Throw<OperationCanceledException>(
+            "a cancellation that arrives mid-render must stop it, not let it run to completion");
+        warnings.Should().Be(1, "the cancellation came from inside the render");
+    }
+
+    [Fact]
+    public void Rasterize_HonoursCancellationRaisedDuringPainting()
+    {
+        // The display-list build completes (the token is live but not yet
+        // cancelled), then the render enters the PAINT phase, where the test-only
+        // PaintOpObserver fires on the first painted operator and cancels the
+        // token. The paint loop's own per-operator poll must then stop the render.
+        // The 50 fills are ZERO-AREA (0 0 0 0 re f): each produces a paint
+        // operator, but painting it covers no scanline rows, so the scanline-row
+        // poll never fires — only the paint loop's own per-operator poll can stop
+        // the render (D-731, T-1). An off-page fill would not do: it still reaches
+        // a row poll, which would stop the render even with the per-op poll gone,
+        // so the earlier on-page/off-page content left the per-op poll unpinned.
+        // The observer cancels on the first op; with the poll present the render
+        // stops before a second op is painted, so exactly one op is observed; with
+        // the per-op poll removed the render runs all 50 ops to completion and this
+        // fails. Every renderer warning is raised while the display list is BUILT,
+        // so no public-API test can reach this poll — only the internal seam can.
+        // (3.37.0 cp6, D-715 — internal test seam via InternalsVisibleTo, no public
+        // API change; T-1 sharpening, cp8.)
+        using PdfDocument doc = Open(Repeat("0 0 0 0 re f\n", 50));
+        PageRasterizer rasterizer = new PageRasterizer(doc.Objects, new RenderOptions { Dpi = 72 });
+        using CancellationTokenSource cts = new CancellationTokenSource();
+        int paintedOps = 0;
+        rasterizer.PaintOpObserver = () =>
+        {
+            paintedOps++;
+            cts.Cancel();
+        };
+
+        Action render = () => rasterizer.Rasterize(doc.Pages[0], cts.Token);
+
+        cts.IsCancellationRequested.Should().BeFalse("the token is live when the render starts");
+        render.Should().Throw<OperationCanceledException>(
+            "a cancellation raised during the paint phase must stop the render");
+        paintedOps.Should().Be(1, "the per-operator poll stops the render right after the first op is observed");
     }
 
     [Fact]
@@ -263,6 +313,24 @@ public sealed class RenderGuardTests
         }
 
         return sb.ToString();
+    }
+
+    // A one-page PDF whose content is drawn verbatim and whose single image
+    // XObject (Im0) is a 2x2 DCTDecode image with deliberately invalid data, so
+    // the renderer skips it and raises exactly one warning on the render thread.
+    private static PdfDocument OpenWithImage(string content, Action<Chuvadi.Pdf.Primitives.PdfWarning> onWarning)
+    {
+        string[] bodies =
+        {
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Resources<</XObject<</Im0 5 0 R>>>>/Contents 4 0 R>>",
+            "<</Length " + content.Length + ">>\nstream\n" + content + "\nendstream",
+            "<</Type/XObject/Subtype/Image/Width 2/Height 2/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode/Length 4>>\nstream\nJUNK\nendstream",
+        };
+        return PdfDocument.Open(
+            new MemoryStream(Encoding.Latin1.GetBytes(Assemble(bodies))),
+            new PdfOpenOptions { OnWarning = onWarning });
     }
 
     private static PdfDocument Open(string content, PdfLimits? limits = null, bool flate = false)

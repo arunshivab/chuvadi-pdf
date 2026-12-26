@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.IO;
 
@@ -29,6 +30,13 @@ namespace Chuvadi.Pdf.Operations;
 /// </remarks>
 public static class Imposition
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Booklet(Stream output, PdfDocument source, BookletOptions options, EncryptionOptions? encryption) => Booklet(output, source, options, encryption, null, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void NUp(Stream output, PdfDocument source, NUpOptions options, EncryptionOptions? encryption) => NUp(output, source, options, encryption, null, false);
+
     /// <summary>Lays out the source pages as an N-up grid and writes the result.</summary>
     /// <param name="output">The stream to write to.</param>
     /// <param name="source">The source document.</param>
@@ -40,14 +48,21 @@ public static class Imposition
     /// <param name="source">The source document.</param>
     /// <param name="options">The grid layout options.</param>
     /// <param name="encryption">The encryption options, or null for no encryption.</param>
-    public static void NUp(Stream output, PdfDocument source, NUpOptions options, EncryptionOptions? encryption)
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// Mutually exclusive with <paramref name="encryption"/>.
+    /// </param>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
+    public static void NUp(Stream output, PdfDocument source, NUpOptions options, EncryptionOptions? encryption, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(source, "imposed", () =>
         {
             ArgumentNullException.ThrowIfNull(output);
             IReadOnlyList<ImpositionSheet> plan = PlanNUp(source, options);
-            Execute(output, source, plan, encryption);
-        });
+            Execute(output, source, plan, encryption, preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     /// <summary>Lays out the source pages as a 2-up saddle-stitch booklet and writes the result.</summary>
@@ -61,14 +76,21 @@ public static class Imposition
     /// <param name="source">The source document.</param>
     /// <param name="options">The booklet layout options.</param>
     /// <param name="encryption">The encryption options, or null for no encryption.</param>
-    public static void Booklet(Stream output, PdfDocument source, BookletOptions options, EncryptionOptions? encryption)
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// Mutually exclusive with <paramref name="encryption"/>.
+    /// </param>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
+    public static void Booklet(Stream output, PdfDocument source, BookletOptions options, EncryptionOptions? encryption, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(source, "imposed", () =>
         {
             ArgumentNullException.ThrowIfNull(output);
             IReadOnlyList<ImpositionSheet> plan = PlanBooklet(source, options);
-            Execute(output, source, plan, encryption);
-        });
+            Execute(output, source, plan, encryption, preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     /// <summary>
@@ -289,7 +311,7 @@ public static class Imposition
     }
 
     private static void Execute(
-        Stream output, PdfDocument source, IReadOnlyList<ImpositionSheet> plan, EncryptionOptions? encryption)
+        Stream output, PdfDocument source, IReadOnlyList<ImpositionSheet> plan, EncryptionOptions? encryption, SourceEncryptionLock? preserveEncryption)
     {
         PageComposer composer = new PageComposer();
         foreach (ImpositionSheet sheet in plan)
@@ -305,7 +327,7 @@ public static class Imposition
             }
         }
 
-        composer.Write(output, encryption);
+        composer.Write(output, encryption, preserveEncryption);
     }
 }
 

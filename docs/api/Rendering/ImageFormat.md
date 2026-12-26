@@ -15,6 +15,7 @@ public enum ImageFormat
 | `Raw` | Raw raw byte buffer in the declared color space. |
 | `Jpeg` | JPEG-encoded (DCT). Pass through unchanged where possible. |
 | `Png` | PNG-encoded (FlateDecode-based). |
+| `Jpx` | JPEG 2000 (JPXDecode) codestream bytes. N-2 (D-495): these are NOT raw samples — a sink must decode them through `ImageDecoding`, never interpret `ImageOp.PixelData` as pixels. |
 
 ---
 

@@ -63,16 +63,42 @@ internal static class GenericRegion
             new TemplatePixel(-4, 0), new TemplatePixel(-3, 0), new TemplatePixel(-2, 0),
             new TemplatePixel(-1, 0),
         },
+
+        // Index 4: the extended template for GBTEMPLATE = 0, EXTTEMPLATE = 1 (T.88 §6.2.5.3,
+        // Figure 3(b)). The four FIXED (non-AT) pixels; the other twelve pixels are the AT
+        // pixels A1..A12 supplied by the segment. Sixteen pixels total, like GBTEMPLATE 0.
+        new[]
+        {
+            new TemplatePixel(-1, -1), new TemplatePixel(0, -1), new TemplatePixel(1, -1),
+            new TemplatePixel(-1, 0),
+        },
     };
 
-    // SLTP pseudo-pixel context per template for the TPGDON line bit (T.88 §6.2.5.7).
-    private static readonly int[] SltpContext = { 0x9B25, 0x0795, 0x00E5, 0x0195 };
+    // GenericRegion.Decode template index for GBTEMPLATE = 0 with EXTTEMPLATE = 1.
+    internal const int ExtendedTemplate0 = 4;
+
+    // SLTP pseudo-pixel context per template for the TPGDON line bit (T.88 §6.2.5.7). The
+    // extended template (index 4) has no standardised SLTP context here; TPGDON with
+    // EXTTEMPLATE is rejected in Decode/Encode, so its entry is an unused placeholder.
+    private static readonly int[] SltpContext = { 0x9B25, 0x0795, 0x00E5, 0x0195, 0 };
 
     /// <summary>Nominal AT-pixel positions for the given template.</summary>
     /// <param name="template">GBTEMPLATE index, 0..3.</param>
     /// <returns>The default adaptive-template pixel offsets.</returns>
     internal static TemplatePixel[] DefaultAt(int template)
     {
+        if (template == ExtendedTemplate0)
+        {
+            // A1..A12 nominal locations (T.88 Table 5, EXTTEMPLATE = 1 column).
+            return new[]
+            {
+                new TemplatePixel(-2, 0), new TemplatePixel(0, -2), new TemplatePixel(-2, -1),
+                new TemplatePixel(-1, -2), new TemplatePixel(1, -2), new TemplatePixel(2, -1),
+                new TemplatePixel(-3, 0), new TemplatePixel(-4, 0), new TemplatePixel(2, -2),
+                new TemplatePixel(3, -1), new TemplatePixel(-2, -2), new TemplatePixel(-3, -1),
+            };
+        }
+
         return template == 0
             ? new[]
             {
@@ -111,6 +137,11 @@ internal static class GenericRegion
         ArgumentNullException.ThrowIfNull(mq);
         ArgumentNullException.ThrowIfNull(cx);
         ArgumentNullException.ThrowIfNull(at);
+
+        if (template == ExtendedTemplate0 && tpgdon)
+        {
+            throw new FilterException("JBIG2Decode", "EXTTEMPLATE with TPGDON is not yet supported.");
+        }
 
         Jbig2Bitmap bitmap = new Jbig2Bitmap(width, height);
         IReadOnlyList<TemplatePixel> pixels = OrderedTemplate(template, at);
@@ -166,6 +197,11 @@ internal static class GenericRegion
     {
         ArgumentNullException.ThrowIfNull(bitmap);
         ArgumentNullException.ThrowIfNull(at);
+
+        if (template == ExtendedTemplate0 && tpgdon)
+        {
+            throw new FilterException("JBIG2Decode", "EXTTEMPLATE with TPGDON is not yet supported.");
+        }
 
         MQEncoder mq = new MQEncoder();
         byte[] cx = new byte[ContextSize(template, at)];

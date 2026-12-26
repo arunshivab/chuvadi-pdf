@@ -80,4 +80,38 @@ internal sealed class Jbig2Bitmap
     {
         Data[(y * Width) + x] = (byte)value;
     }
+
+    /// <summary>
+    /// Builds a bitmap from packed one-bit-per-pixel rows (most significant bit
+    /// first, stride <c>(width + 7) / 8</c>, 1 = foreground/black). Used to lift an
+    /// MMR-decoded collective or region bitmap into the one-byte-per-pixel form.
+    /// </summary>
+    /// <param name="packed">The packed rows; bytes past the end read as 0.</param>
+    /// <param name="width">Width in pixels.</param>
+    /// <param name="height">Height in pixels.</param>
+    /// <returns>The unpacked bitmap.</returns>
+    internal static Jbig2Bitmap FromPackedRows(byte[] packed, int width, int height)
+    {
+        ArgumentNullException.ThrowIfNull(packed);
+
+        Jbig2Bitmap bitmap = new Jbig2Bitmap(width, height);
+        int stride = (width + 7) / 8;
+        for (int y = 0; y < height; y++)
+        {
+            int rowStart = y * stride;
+            for (int x = 0; x < width; x++)
+            {
+                int byteIndex = rowStart + (x >> 3);
+                if (byteIndex >= packed.Length)
+                {
+                    continue;
+                }
+
+                int bit = (packed[byteIndex] >> (7 - (x & 7))) & 1;
+                bitmap.Set(x, y, bit);
+            }
+        }
+
+        return bitmap;
+    }
 }

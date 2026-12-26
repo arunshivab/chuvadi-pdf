@@ -98,6 +98,10 @@ public sealed class SanitizeReport
 /// </remarks>
 public static class PdfSanitizer
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static SanitizeReport Sanitize(PdfDocument document, Stream output, SanitizeOptions? options) => Sanitize(document, output, options, false);
+
     private static readonly HashSet<string> SafeActions = new HashSet<string>(StringComparer.Ordinal)
     {
         "GoTo", "Thread", "SetOCGState", "Trans", "Hide", "Named",
@@ -124,7 +128,8 @@ public static class PdfSanitizer
     /// <exception cref="OperationsException">
     /// The document is encrypted and <see cref="SanitizeOptions.AllowEncryptedInput"/> is false.
     /// </exception>
-    public static SanitizeReport Sanitize(PdfDocument document, Stream output, SanitizeOptions? options = null)
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
+    public static SanitizeReport Sanitize(PdfDocument document, Stream output, SanitizeOptions? options = null, bool allowSignatureInvalidation = false)
     {
         return PdfWriteGuard.Run(document, "sanitized", () =>
         {
@@ -203,12 +208,12 @@ public static class PdfSanitizer
 
             PdfWriter.Write(output, objects, trailer);
             return report;
-        });
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     /// <summary>
     /// Reports the active content in <paramref name="document"/> without
-    /// changing or writing anything: what <see cref="Sanitize"/> would remove
+    /// changing or writing anything: what <see cref="Sanitize(Chuvadi.Pdf.Documents.PdfDocument, System.IO.Stream, Chuvadi.Pdf.Operations.SanitizeOptions)"/> would remove
     /// with the same options.
     /// </summary>
     /// <param name="document">The document to inspect.</param>

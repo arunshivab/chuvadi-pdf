@@ -14,6 +14,14 @@ The supplied `Transform` maps the source page's coordinate space to the target s
 
 ## Methods
 
+### `Write`
+
+```csharp
+void Write(Stream output, EncryptionOptions? encryption) => Write(output, encryption, null)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
 ### `AddPage`
 
 ```csharp
@@ -77,7 +85,7 @@ Writes the composed document to `output`.
 ### `Write`
 
 ```csharp
-void Write(Stream output, EncryptionOptions? encryption)
+void Write(Stream output, EncryptionOptions? encryption, SourceEncryptionLock? preserveEncryption = null)
 ```
 
 Writes the composed document to `output`, optionally encrypting it. Pass an `EncryptionOptions` to encrypt, or null for no encryption. PDF 32000-1:2008 §7.6 — encryption.
@@ -86,6 +94,7 @@ Writes the composed document to `output`, optionally encrypting it. Pass an `Enc
 
 - `output` — The stream to write to.
 - `encryption` — The encryption options, or null for no encryption.
+- `preserveEncryption` — A lock captured from an encrypted source (`Chuvadi.Pdf.Documents.PdfDocument.CaptureEncryptionLock`) to keep its encryption on the output (3.37.0, D-421); null writes the output unencrypted, as before. Mutually exclusive with `encryption`.
 
 ---
 

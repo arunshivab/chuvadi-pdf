@@ -49,6 +49,17 @@ public sealed class RepairReport
     /// <summary>True when the input appeared truncated (trailing content was missing).</summary>
     public bool TruncationDetected { get; init; }
 
+    /// <summary>
+    /// True when the recovered document carried a digital signature and repair was
+    /// not opted in to invalidate it, so <b>no output was written</b>
+    /// (<see cref="OutputByteCount"/> is 0) and <see cref="Repaired"/> is false.
+    /// Call <see cref="PdfRepairer.Repair(System.IO.Stream, System.IO.Stream, bool)"/>
+    /// with <c>allowSignatureInvalidation: true</c> to repair it anyway, producing
+    /// a file whose signature no longer verifies — the signature dictionary is
+    /// still written, but over a byte range the rewrite has changed (3.37.0, D-632, F-2).
+    /// </summary>
+    public bool SignatureRefused { get; init; }
+
     /// <summary>Size in bytes of the original input.</summary>
     public long OriginalByteCount { get; init; }
 

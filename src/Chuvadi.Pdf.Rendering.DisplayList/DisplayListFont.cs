@@ -253,6 +253,32 @@ public sealed class DisplayListFont
         BaseFont.Length > 7 && BaseFont[6] == '+' && BaseFont[..6].All(c => c is >= 'A' and <= 'Z');
 
     /// <summary>
+    /// True when the font's writing mode is vertical (/WMode 1), as the
+    /// authoritative <see cref="Chuvadi.Pdf.Fonts.PdfFont"/> resolves it from the
+    /// embedded CMap body and the dictionary. Consumers that lay out or locate
+    /// glyphs (the vertical display-list path, the redaction verifier) read this
+    /// rather than re-deriving the mode.
+    /// </summary>
+    public bool IsVertical => GetPdfFont()?.IsVertical ?? false;
+
+    /// <summary>
+    /// True when the font is a composite (Type0) whose writing mode is
+    /// INDETERMINATE: its embedded CMap body carries no /WMode while the font or
+    /// encoding dictionary names one (or they disagree), so viewers may lay it
+    /// out either way. The redactor fails closed on such a font (it tests both a
+    /// horizontal band and a vertical column); the verifier mirrors that rule
+    /// through this flag (D-508 F-2).
+    /// </summary>
+    public bool IsVerticalIndeterminate
+    {
+        get
+        {
+            Chuvadi.Pdf.Fonts.PdfFont? pdfFont = GetPdfFont();
+            return pdfFont is not null && pdfFont.IsComposite && pdfFont.IsVerticalIndeterminate;
+        }
+    }
+
+    /// <summary>
     /// The program's units per em: from the TrueType <c>head</c> table or the
     /// CFF font matrix; 1000 for Type 1, Type 3 and fonts that are not embedded.
     /// </summary>

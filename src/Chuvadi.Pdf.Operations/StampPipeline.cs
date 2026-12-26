@@ -11,6 +11,7 @@ using System.IO;
 using System.Text;
 using Chuvadi.Pdf.Authoring;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.IO;
 using Chuvadi.Pdf.Objects;
@@ -24,10 +25,14 @@ namespace Chuvadi.Pdf.Operations;
 /// all in a single write. This avoids the repeated full-document serialization
 /// that results from chaining the standalone stamp operations, each of which
 /// writes the document on its own. Add steps in any order; call
-/// <see cref="Write(System.IO.Stream, Chuvadi.Pdf.IO.EncryptionOptions?)"/> once to emit the result.
+/// <see cref="Write(System.IO.Stream, Chuvadi.Pdf.IO.EncryptionOptions?, Chuvadi.Pdf.Encryption.SourceEncryptionLock?)"/> once to emit the result.
 /// </summary>
 public sealed class StampPipeline
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public void Write(Stream output, EncryptionOptions? encryption) => Write(output, encryption, null);
+
     private readonly PdfDocument _document;
     private readonly StampWriter _writer;
     private readonly MarkTextComposer _composer;
@@ -196,10 +201,16 @@ public sealed class StampPipeline
     /// <summary>Writes the stamped document to <paramref name="output"/> in a single pass.</summary>
     /// <param name="output">The stream to write to.</param>
     /// <param name="encryption">The encryption options, or null for no encryption.</param>
-    public void Write(Stream output, EncryptionOptions? encryption = null)
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// Mutually exclusive with <paramref name="encryption"/>.
+    /// </param>
+    public void Write(Stream output, EncryptionOptions? encryption = null, SourceEncryptionLock? preserveEncryption = null)
     {
         ArgumentNullException.ThrowIfNull(output);
-        _writer.Write(output, encryption);
+        _writer.Write(output, encryption, preserveEncryption);
     }
 
     private StampPipeline AddAnchoredText(string template, StampAnchor anchor, double fontSize, ColorF color, double marginX, double marginY, IEnumerable<int>? pages, StampNumbering? numbering, string? filePath, DateTimeOffset? timestamp)

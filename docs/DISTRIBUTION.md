@@ -15,9 +15,13 @@ for everyone rather than convenient for one app.
 
 ## What ships
 
-The library is **33 packable `src/` projects** — 32 modules plus the
-`Chuvadi.Pdf` meta-package. Each module is published as its own package, so a
-consumer can take exactly what they need:
+The library is **35 packable `src/` projects** — 34 modules plus the
+`Chuvadi.Pdf` meta-package. (`Chuvadi.Pdf.Fonts.Cjk` is held out of 3.37.0 —
+`IsPackable=false` — because it bundles no faces yet; the
+`RenderOptions.CjkFallbackFont` API ships in `Chuvadi.Pdf.Fonts.Rendering`, and
+consumers supply their own `FallbackFont` until the subset faces are added.) Each
+module is published as its own package, so a consumer can take exactly what they
+need:
 
 - **Object model and read/write core** — `Chuvadi.Pdf.Primitives`,
   `Chuvadi.Pdf.Objects`, `Chuvadi.Pdf.IO`, `Chuvadi.Pdf.Documents`,
@@ -52,9 +56,13 @@ versions line up automatically (a `ProjectReference` becomes a package
 dependency at the same version). This matches the `git tag vX.Y.Z` release flow.
 The current released version is **3.36.0**.
 
-## Release checklist (run at tag time, every release)
+## Release checklist (every release)
 
-Do these in order, on the merged `main` commit you are about to tag:
+The order matters: the CHANGELOG date and the version strings must already be
+in the commit that the tag points at, and `pack.ps1` packs **only** a clean
+checkout whose `HEAD` is the tag (it refuses a dirty tree or an untagged
+commit). So date and bump **first**, merge, **then** tag, **then** pack from the
+tag — never pack before the tag exists (D-535).
 
 1. **Date the CHANGELOG heading.** Change the top section from
    `## [X.Y.Z] - Unreleased` to `## [X.Y.Z] - <tag date, YYYY-MM-DD>`. The
@@ -63,27 +71,32 @@ Do these in order, on the merged `main` commit you are about to tag:
 2. **Bump the version strings in this file** — the "current released version"
    line above and the `vX.Y.Z` / `-Version X.Y.Z` values in the block below —
    to the version being released.
-3. Then tag and build **from the tag**, as below.
+3. **Commit steps 1–2 and merge to `main`.** This merged commit is the one you
+   tag; its tree already carries the dated CHANGELOG and bumped versions.
+4. **Tag the merged commit, then pack from the tag** (below).
 
 ## Build and publish (local feeds)
 
 Chuvadi currently publishes to **local folder feeds only, not nuget.org.**
-From the repository root:
-
-Tag first, then build **from the tag**, so the published packages are provably
-the exact tagged commit — never a later edit that slipped in before the pack.
+From the repository root. The dated-CHANGELOG/version commit is already on
+`main` (checklist steps 1–3); now tag that commit and build **from the tag**, so
+the published packages are provably the exact tagged commit — never a later edit
+that slipped in before the pack.
 
 ```powershell
-# 1. Tag the release on merged main with a signed, annotated tag, and push it.
-git tag -s v3.36.0 -m "Chuvadi v3.36.0"
-git push origin v3.36.0
+# 1. Tag the merged main commit with a signed, annotated tag, and push it.
+git tag -s v3.37.0 -m "Chuvadi v3.37.0"
+git push origin v3.37.0
 
 # 2. Check out the tag (detached) and produce every package at that version.
 #    pack.ps1 cleans bin/obj, builds Release, runs the full test suite, then
 #    packs — so the .nupkg bytes come from the tagged commit, not the branch.
-git checkout v3.36.0
-.\build\pack.ps1 -Version 3.36.0
-#    -> artifacts\nupkg\*.nupkg   (33 packages, all at 3.36.0)
+#    Pass the previous release as the baseline so SDK package validation fails
+#    the pack on any unintended public API break (brand-new packages, which have
+#    no baseline, are exempt automatically — D-535).
+git checkout v3.37.0
+.\build\pack.ps1 -Version 3.37.0 -BaselineVersion 3.36.0 -BaselineDir C:\Users\aruns\Documents\local-nuget
+#    -> artifacts\nupkg\*.nupkg   (all packages at 3.37.0)
 
 # 3. Publish by FLAT-COPYING the .nupkg files into each local feed.
 #    Do NOT use `dotnet nuget push` for the local feeds — it creates a
@@ -102,33 +115,15 @@ must match the tag, so the package version and the tag never drift apart.
 > The meta-package must be in the solution for the solution-level pack to
 > include it. It is already registered in `Chuvadi.slnx`.
 
-## Publishing to nuget.org (not yet enabled)
+## Public nuget.org publishing — not done (D-727)
 
-Public nuget.org publishing is a future step (see `docs/BACKLOG.md`,
-distribution housekeeping). Before the first public push, complete these
-one-time items:
+**Chuvadi is distributed commercially and is not published to nuget.org.** There
+is no public-push step: distribution is the two local folder feeds above
+(produced by `build\pack.ps1` and flat-copied in) plus the GitHub release assets
+attached by `build\release-assets.ps1`. Consumers restore from the local feeds,
+not from a public source.
 
-1. **Project / repository URL.** `Directory.Build.props` sets
-   `PackageProjectUrl` and `RepositoryUrl` to
-   `https://github.com/arunshivab/chuvadi-pdf` (the public repo). Confirm this
-   is the canonical public home — it is shown on nuget.org and drives source
-   linking.
-2. **Source Link.** Source Link (jump-to-source from the debugger) works only if
-   the repository is publicly reachable at that URL. The repo is public, so
-   embedded PDBs plus a `Microsoft.SourceLink.GitHub` reference give consumers
-   real source debugging.
-3. **Reserve the `Chuvadi` ID prefix** on nuget.org so the `Chuvadi.*` and
-   `Chuvadi.Pdf.*` package IDs are protected.
-4. **Package icon.** Replace the placeholder `icon.png` at the repo root with the
-   real project icon (128×128 PNG).
-5. **Documentation completeness.** `Directory.Build.props` suppresses `CS1591`
-   (missing XML doc warnings) during development. Remove that suppression before
-   a 1.0 public release so every public member is documented in the shipped
-   packages.
-6. **Meta-package coverage.** Reconcile the `Chuvadi.Pdf` meta-package's direct
-   dependencies to list the newer modules (Xfa, PdfA, Text.Shaping, Color,
-   Rendering.Raster, Rendering.Walking) rather than relying solely on transitive
-   resolution.
-7. **API key.** Store the nuget.org API key as `NUGET_API_KEY` (environment
-   variable / CI secret); never commit it or pass it where it could be logged,
-   then push with `--skip-duplicate`.
+`build\publish.ps1` (which previously pushed to nuget.org) is disabled: running
+it refuses with a message pointing here. It is kept only so the removal is
+visible in history; do not re-enable a public push without an explicit decision
+from Arun.

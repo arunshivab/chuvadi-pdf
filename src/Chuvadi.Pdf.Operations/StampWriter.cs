@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.IO;
 using Chuvadi.Pdf.Objects;
 using Chuvadi.Pdf.Primitives;
@@ -70,7 +71,7 @@ internal sealed class StampWriter
         Write(output, null);
     }
 
-    internal void Write(Stream output, EncryptionOptions? encryption)
+    internal void Write(Stream output, EncryptionOptions? encryption, SourceEncryptionLock? preserveEncryption = null)
     {
         List<PdfIndirectObject> allObjects = new List<PdfIndirectObject>();
         HashSet<int> modifiedPageNumbers = new HashSet<int>();
@@ -112,7 +113,7 @@ internal sealed class StampWriter
 
         allObjects.AddRange(_extraObjects);
 
-        PdfWriter.Write(output, allObjects, BuildTrailer(), encryption);
+        PdfWriter.Write(output, allObjects, BuildTrailer(), encryption, preserveEncryption: preserveEncryption);
     }
 
     internal PdfObjectId AllocateId()
@@ -228,10 +229,14 @@ internal sealed class StampWriter
         return pageDict;
     }
 
-    private static PdfDictionary GetOrCreateSubdict(PdfDictionary parent, string key)
+    // 3.37.0: the page may hold a resource sub-dictionary (e.g. /Font) as an
+    // indirect reference (/Font 1 0 R), a common layout. Resolve it before
+    // copying, so the page's own fonts/resources are preserved and the overlay
+    // entry is merged in — rather than replaced, which blanked the page's text.
+    private PdfDictionary GetOrCreateSubdict(PdfDictionary parent, string key)
     {
         if (parent.TryGetValue(PdfName.Intern(key), out PdfPrimitive? existing)
-            && existing is PdfDictionary dict)
+            && _document.Objects.Resolve(existing) is PdfDictionary dict)
         {
             return ObjectImporter.CopyDictionary(dict);
         }

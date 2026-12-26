@@ -39,11 +39,18 @@ internal sealed class SegmentHeader
     internal const int TypeImmediateTextRegion = 6;
     internal const int TypeImmediateLosslessTextRegion = 7;
     internal const int TypePatternDictionary = 16;
+    internal const int TypeIntermediateHalftoneRegion = 20;
+    internal const int TypeImmediateHalftoneRegion = 22;
+    internal const int TypeImmediateLosslessHalftoneRegion = 23;
     internal const int TypeIntermediateGenericRegion = 36;
     internal const int TypeImmediateGenericRegion = 38;
     internal const int TypeImmediateLosslessGenericRegion = 39;
+    internal const int TypeIntermediateGenericRefinementRegion = 40;
+    internal const int TypeImmediateGenericRefinementRegion = 42;
+    internal const int TypeImmediateLosslessGenericRefinementRegion = 43;
     internal const int TypePageInformation = 48;
     internal const int TypeEndOfPage = 49;
+    internal const int TypeTables = 53;
     internal const int TypeEndOfStripe = 50;
     internal const int TypeEndOfFile = 51;
 

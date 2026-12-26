@@ -45,7 +45,7 @@ Initialises a bookmark kept from the document's outline (3.33.0), with a title a
 
 **Parameters**
 
-- `source` — The bookmark as `OutlineReader.GetOutlines` read it from the same document that is passed to `OutlineWriter.Apply`.
+- `source` — The bookmark as `OutlineReader.GetOutlines` read it from the same document that is passed to `OutlineWriter.Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Operations.OutlineEntry})`.
 - `title` — The bookmark's display title.
 - `children` — The nested child bookmarks. <exception cref="ArgumentNullException">A parameter is null.</exception>
 

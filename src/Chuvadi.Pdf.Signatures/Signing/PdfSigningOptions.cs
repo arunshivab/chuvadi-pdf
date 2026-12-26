@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using Chuvadi.Cryptography.Timestamps;
 using Chuvadi.Cryptography.X509;
+using Chuvadi.Pdf.Encryption;
 
 namespace Chuvadi.Pdf.Signatures.Signing;
 
@@ -108,4 +109,19 @@ public sealed class PdfSigningOptions
     /// be used to discover it from the certs themselves.
     /// </remarks>
     public LtvOptions? LtvOptions { get; init; }
+
+    /// <summary>
+    /// A lock captured from an encrypted source
+    /// (<see cref="Chuvadi.Pdf.Documents.PdfDocument.CaptureEncryptionLock"/>) to
+    /// keep its encryption on the signed output (3.37.0, D-421).
+    /// </summary>
+    /// <remarks>
+    /// Signing rewrites the whole document, and encrypting a signed file while
+    /// leaving the signature's <c>/Contents</c> exempt is not yet implemented, so
+    /// a non-null value makes <see cref="PdfSigner.Sign"/> and
+    /// <see cref="PdfSigner.SignAsync"/> throw
+    /// <see cref="Chuvadi.Pdf.Primitives.PdfEncryptionException"/> rather than
+    /// write a decrypted signed copy. Null (the default) is the normal path.
+    /// </remarks>
+    public SourceEncryptionLock? PreserveEncryption { get; init; }
 }

@@ -3,6 +3,7 @@
 // PHASE: Document operations — header/footer options.
 
 using System.Collections.Generic;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Graphics;
 
 namespace Chuvadi.Pdf.Operations;
@@ -136,4 +137,12 @@ public sealed class HeaderFooterOptions
     /// space (see <see cref="Chuvadi.Pdf.Documents.PdfPage.GetDisplayTransform"/>).
     /// </summary>
     public bool PlaceInDisplaySpace { get; init; }
+
+    /// <summary>
+    /// Gets or initialises a lock captured from an encrypted source
+    /// (<see cref="Chuvadi.Pdf.Documents.PdfDocument.CaptureEncryptionLock"/>) to
+    /// keep its encryption on the output (3.37.0, D-421). Null (the default)
+    /// writes the output unencrypted, as before.
+    /// </summary>
+    public SourceEncryptionLock? PreserveEncryption { get; init; }
 }

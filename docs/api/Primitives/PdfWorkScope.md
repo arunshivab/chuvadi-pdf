@@ -69,7 +69,17 @@ Gets the content-stream operators counted in this scope so far.
 __static__
 
 ```csharp
-static PdfWorkScope Enter(PdfLimits? limits, CancellationToken cancellationToken = default)
+static PdfWorkScope Enter(PdfLimits? limits, CancellationToken cancellationToken) => Enter(limits, cancellationToken, null)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `Enter`
+
+__static__
+
+```csharp
+static PdfWorkScope Enter(PdfLimits? limits, CancellationToken cancellationToken = default, Action<PdfWarning>? onWarning = null)
 ```
 
 Opens a scope on the current flow. Dispose it (for example with `using`) to restore the previous scope.
@@ -78,8 +88,23 @@ Opens a scope on the current flow. Dispose it (for example with `using`) to rest
 
 - `limits` — The limits to apply. Null (3.36.0) applies `PdfLimits.Default` (the safe defaults) at the top level, so work run with no limits specified is still guarded; nested in another scope it adds nothing of its own and the enclosing scope's limits alone apply. Pass `PdfLimits.Unlimited` to turn them off.
 - `cancellationToken` — The token to honour.
+- `onWarning` — A receiver for `PdfWarning`s raised by ambient work (stream and image decoding) inside this scope, or null for none. It makes a document's `PdfOpenOptions.OnWarning` reachable from leaf decoders (such as the JBIG2 filter) that have no document reference; `ReportWarning` delivers to the nearest enclosing scope that has one (3.37.0).
 
 **Returns:** The new scope.
+
+### `ReportWarning`
+
+__static__
+
+```csharp
+static void ReportWarning(PdfWarning warning)
+```
+
+Delivers `warning` to the `onWarning` receiver of the nearest enclosing scope that has one, and does nothing when no open scope has a receiver. Leaf decoders that recover from a malformed stream call this to surface the recovery through the document's `PdfOpenOptions.OnWarning` without a reference to the document (3.37.0).
+
+**Parameters**
+
+- `warning` — The warning to deliver.
 
 ### `ThrowIfCancellationRequested`
 
@@ -118,6 +143,22 @@ Checks the graphics-state nesting depth against `PdfLimits.MaxGraphicsStateDepth
 **Parameters**
 
 - `depth` — The number of `q`s not yet balanced by a `Q`.
+
+### `IsGraphicsStateDepthExceeded`
+
+__static__
+
+```csharp
+static bool IsGraphicsStateDepthExceeded(int depth)
+```
+
+Like `CheckGraphicsStateDepth` for cancellation, but reports whether `depth` exceeds `PdfLimits.MaxGraphicsStateDepth` instead of throwing — for the render paths that warn and keep drawing rather than fail (3.37.0, D-421 / D-436 B). Cancellation is still honoured.
+
+**Parameters**
+
+- `depth` — The number of `q`s not yet balanced by a `Q`.
+
+**Returns:** `true` when the depth is over an active limit.
 
 ### `ChargeMemory`
 

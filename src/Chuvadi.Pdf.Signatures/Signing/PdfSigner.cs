@@ -15,6 +15,7 @@ using Chuvadi.Cryptography.Ocsp;
 using Chuvadi.Cryptography.Revocation;
 using Chuvadi.Cryptography.X509;
 using Chuvadi.Pdf.Primitives;
+using Chuvadi.Pdf.Signatures.Verification;
 
 namespace Chuvadi.Pdf.Signatures.Signing;
 
@@ -76,6 +77,7 @@ public static class PdfSigner
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(signer);
         ArgumentNullException.ThrowIfNull(options);
+        ThrowIfCannotPreserveEncryption(options);
         ThrowIfAlreadySigned(document);
 
         DateTimeOffset signingTime = options.SigningTime ?? DateTimeOffset.UtcNow;
@@ -287,6 +289,7 @@ public static class PdfSigner
         // ── Step 10: splice CMS into /Contents placeholder ──────────────
         WriteHexAt(pdfBytes, contentsValueStart + 1, cms);
 
+        EnsureSignedKeyMatchesCertificate(pdfBytes);
         return pdfBytes;
     }
 
@@ -308,6 +311,7 @@ public static class PdfSigner
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(signer);
         ArgumentNullException.ThrowIfNull(options);
+        ThrowIfCannotPreserveEncryption(options);
         ThrowIfAlreadySigned(document);
 
         DateTimeOffset signingTime = options.SigningTime ?? DateTimeOffset.UtcNow;
@@ -532,7 +536,30 @@ public static class PdfSigner
         // ── Step 10: splice CMS into /Contents placeholder ──────────────
         WriteHexAt(pdfBytes, contentsValueStart + 1, cms);
 
+        EnsureSignedKeyMatchesCertificate(pdfBytes);
         return pdfBytes;
+    }
+
+    // 3.37.0 (D-434, Tier 0 / SIG-04): a signing key that does not match the
+    // certificate produces a CMS that does not verify against the certificate's
+    // public key. Catch it here so signing fails fast with a clear error instead
+    // of silently returning an invalid signature.
+    private static void EnsureSignedKeyMatchesCertificate(byte[] signedPdf)
+    {
+        using PdfDocument check = PdfDocument.Open(new MemoryStream(signedPdf, writable: false), leaveOpen: false);
+        IReadOnlyList<PdfSignature> sigs = check.Signatures();
+        if (sigs.Count == 0)
+        {
+            return;
+        }
+
+        SignatureVerificationResult result = sigs[^1].Verify(check);
+        if (!result.IntegrityVerified)
+        {
+            throw new InvalidOperationException(
+                "The signing key does not match the certificate: the signature just produced does not verify against "
+                + "the certificate's public key (" + result.Message + ").");
+        }
     }
 
     /// <summary>Walks the /Pages tree, collecting page object IDs in document order.</summary>
@@ -644,6 +671,23 @@ public static class PdfSigner
         PdfDictionary page = document.Objects.ResolveAs<PdfDictionary>(new PdfReference(pageId))
             ?? throw new InvalidOperationException($"Could not resolve page {pageId}.");
 
+        // Signature appearance on a /Rotate page: the widget rotates with its
+        // page, so an appearance laid out in page-upright space reads sideways
+        // and mis-sized. Counter-rotate the built appearance by the page
+        // rotation through the form /Matrix, swapping the content box for 90/270
+        // so the text still fills the widget and reads upright. /Rotate 0 is the
+        // identity, so an unrotated page is byte-for-byte unaffected, and a
+        // caller-supplied pre-rendered appearance is left exactly as given.
+        // (D-453 / #70 R-A.)
+        int pageRotation = ((document.Pages[ap.PageIndex].Rotate % 360) + 360) % 360;
+        pageRotation -= pageRotation % 90;
+        double rectWidth = ap.Rectangle[2] - ap.Rectangle[0];
+        double rectHeight = ap.Rectangle[3] - ap.Rectangle[1];
+        bool rotateAppearance = pageRotation != 0 && ap.PreRenderedAppearanceStream is null;
+        bool swapContentExtent = rotateAppearance && (pageRotation == 90 || pageRotation == 270);
+        double contentWidth = swapContentExtent ? rectHeight : rectWidth;
+        double contentHeight = swapContentExtent ? rectWidth : rectHeight;
+
         // Build appearance content stream. The appearance XObject is the first
         // new object (acroFormId + 1); any objects the default appearance
         // needs (fonts, image) follow it.
@@ -666,8 +710,8 @@ public static class PdfSigner
                 ap,
                 signerName,
                 signingTime,
-                ap.Rectangle[2] - ap.Rectangle[0],
-                ap.Rectangle[3] - ap.Rectangle[1],
+                contentWidth,
+                contentHeight,
                 nextIdSeed);
             content = built.Content;
             apResources = built.Resources;
@@ -682,9 +726,28 @@ public static class PdfSigner
         PdfArray bbox = new();
         bbox.Add(new PdfReal(0));
         bbox.Add(new PdfReal(0));
-        bbox.Add(new PdfReal(ap.Rectangle[2] - ap.Rectangle[0]));
-        bbox.Add(new PdfReal(ap.Rectangle[3] - ap.Rectangle[1]));
+        bbox.Add(new PdfReal(contentWidth));
+        bbox.Add(new PdfReal(contentHeight));
         apnDict.Set(PdfName.Intern("BBox"), bbox);
+        if (rotateAppearance)
+        {
+            (double ma, double mb, double mc, double md, double me, double mf) = pageRotation switch
+            {
+                90 => (0.0, 1.0, -1.0, 0.0, contentHeight, 0.0),
+                180 => (-1.0, 0.0, 0.0, -1.0, contentWidth, contentHeight),
+                270 => (0.0, -1.0, 1.0, 0.0, 0.0, contentWidth),
+                _ => (1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+            };
+            PdfArray matrix = new();
+            matrix.Add(new PdfReal(ma));
+            matrix.Add(new PdfReal(mb));
+            matrix.Add(new PdfReal(mc));
+            matrix.Add(new PdfReal(md));
+            matrix.Add(new PdfReal(me));
+            matrix.Add(new PdfReal(mf));
+            apnDict.Set(PdfName.Intern("Matrix"), matrix);
+        }
+
         apnDict.Set(PdfName.Intern("Resources"), apResources);
         apnDict.Set(PdfName.Length, content.Length);
         widgetObjects.Add(new PdfIndirectObject(apnId, new PdfStream(apnDict, content)));
@@ -833,6 +896,20 @@ public static class PdfSigner
             bytes[offset + i * 2 + 1] = (byte)HexDigits[data[i] & 0x0F];
         }
         // Trailing bytes in the placeholder remain '0' (the placeholder was zeroed).
+    }
+
+    // 3.37.0 (D-421, §A): signing rewrites the whole document, and re-encrypting
+    // a signed file while leaving the signature's /Contents exempt is not yet
+    // implemented, so an explicit preserve-encryption request is refused rather
+    // than silently writing a decrypted signed copy.
+    private static void ThrowIfCannotPreserveEncryption(PdfSigningOptions options)
+    {
+        if (options.PreserveEncryption is not null)
+        {
+            throw new PdfEncryptionException(
+                "Signing cannot yet preserve a source document's encryption; sign without a " +
+                "preserve lock, or encrypt the signed output as a separate step.");
+        }
     }
 
     // 3.31.2 (D-207 item 1): Sign rewrites the whole file, which would break

@@ -9,7 +9,7 @@ namespace Chuvadi.Pdf.Operations;
 
 /// <summary>
 /// Options for
-/// <see cref="PageOperations.Merge(System.IO.Stream, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Documents.PdfDocument}, MergeOptions)"/>.
+/// <see cref="PageOperations.Merge(System.IO.Stream, System.Collections.Generic.IReadOnlyList{Chuvadi.Pdf.Documents.PdfDocument}, MergeOptions, bool)"/>.
 /// Controls whether and how each input document's outline (bookmark) tree is
 /// carried into the merged output.
 /// </summary>
@@ -56,7 +56,25 @@ public sealed class MergeOptions
     /// <summary>
     /// Gets or initialises the encryption applied to the merged output, or
     /// null (the default) to write it unencrypted (3.34.0, D-335). The inputs'
-    /// own encryption is never carried over.
+    /// own encryption is never carried over unless <see cref="PreserveEncryption"/>
+    /// is set.
     /// </summary>
     public Chuvadi.Pdf.IO.EncryptionOptions? Encryption { get; init; }
+
+    /// <summary>
+    /// Gets or initialises a lock captured from one of the inputs
+    /// (<see cref="Chuvadi.Pdf.Documents.PdfDocument.CaptureEncryptionLock"/>) to
+    /// encrypt the merged output with that source's protection (3.37.0, D-421) —
+    /// the named-source override for a join. Null (the default) writes the output
+    /// unencrypted unless <see cref="Encryption"/> is set.
+    /// </summary>
+    /// <remarks>
+    /// Mutually exclusive with <see cref="Encryption"/>. When this is null and
+    /// <see cref="Encryption"/> is null, a merge whose inputs carry <em>different</em>
+    /// source encryption throws
+    /// <see cref="EncryptionLockMismatchException"/> rather than silently writing a
+    /// decrypted join; set this to the lock of whichever input the output should
+    /// inherit, or decrypt the inputs first.
+    /// </remarks>
+    public Chuvadi.Pdf.Encryption.SourceEncryptionLock? PreserveEncryption { get; init; }
 }

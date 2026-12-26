@@ -105,6 +105,16 @@ public static class PdfSignatureVerifier
             }
         }
 
+        // 3.37.0 (D-434, Tier 0 / SIG-11): warn when the signer's key is weaker
+        // than today's baseline (RSA shorter than 2048 bits). The signature can
+        // still be cryptographically intact, so the status is unchanged, but the
+        // caller is told rather than left to assume the key is strong.
+        bool weakKey = core.IntegrityVerified && core.SignerCertificate is not null && IsWeakSignerKey(core.SignerCertificate);
+        if (weakKey)
+        {
+            message += " Warning: the signer's key is weak (RSA shorter than 2048 bits).";
+        }
+
         return new SignatureVerificationResult(
             status,
             message,
@@ -121,7 +131,23 @@ public static class PdfSignatureVerifier
             ModificationsAfterSigning = changes.Kind,
             CoversWholeDocument = changes.CoversWholeDocument,
             TrustStatus = TrustFinding(core, opts),
+            WeakSignerKey = weakKey,
         };
+    }
+
+    // 3.37.0 (D-434, Tier 0 / SIG-11): an RSA signer key shorter than 2048 bits
+    // is below today's baseline. The certificate's key could not be extracted,
+    // or a non-RSA key, is not flagged here.
+    private static bool IsWeakSignerKey(X509Certificate certificate)
+    {
+        try
+        {
+            return ExtractPublicKey(certificate) is RsaPublicKey rsa && rsa.ModulusSizeBytes * 8 < 2048;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
     }
 
     private static SignatureVerificationStatus TrustFinding(SignatureVerificationResult core, SignatureVerifyOptions opts)
@@ -170,9 +196,17 @@ public static class PdfSignatureVerifier
                 "The CMS envelope contains no SignerInfo.");
         }
 
-        // PDF signatures carry exactly one signer. If more are present, only
-        // the first is verified — this matches the practical interpretation in
-        // every PDF viewer Chuvadi targets.
+        // 3.37.0 (D-434, Tier 0 / SIG-08): a PDF signature carries exactly one
+        // signer. Earlier, extra SignerInfos were ignored and only the first was
+        // verified, so a crafted envelope could carry a second, unverified
+        // signer. Refuse a multi-signer envelope rather than silently honouring
+        // only the first.
+        if (signedData.SignerInfos.Count > 1)
+        {
+            return Fail(SignatureVerificationStatus.MalformedSignature,
+                "The CMS envelope carries more than one SignerInfo; a PDF signature must have exactly one.");
+        }
+
         SignerInfo signer = signedData.SignerInfos[0];
 
         // Step 3 — locate the signing certificate.

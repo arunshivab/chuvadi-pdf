@@ -122,6 +122,14 @@ bool ApplyPageRotation
 
 Gets or initialises whether the page's own `/Rotate` entry is applied, so the page renders upright the way PDF viewers display it. It adds to `Rotation`. Default: false (the page renders in its unrotated user space, as in earlier releases).
 
+### `ViewerStyleStreamJoin`
+
+```csharp
+bool ViewerStyleStreamJoin
+```
+
+Gets or initialises whether the page's content streams are joined viewer-style — without the PDF §7.8.2 whitespace separator — so a string literal mistakenly split across two streams joins without a gap, matching Poppler. Default: false (spec-correct; the separator is inserted and the stream bytes are never altered) (3.37.0, backlog #73).
+
 ### `IgnoreOptionalContent`
 
 ```csharp
@@ -153,6 +161,22 @@ PdfDisplayBox DisplayBox
 ```
 
 Gets or initialises which page box is rendered (3.32.0, P2). Default: `PdfDisplayBox.CropBox` — the CropBox intersected with the MediaBox, what a viewer shows; content outside it is not drawn, and the output is the box's size with its lower-left corner at the bottom-left pixel. `PdfDisplayBox.MediaBox` renders the whole MediaBox, as before 3.32.0. Pages whose CropBox is absent or equals the MediaBox render the same either way. `PageRasterizer.RenderRegion` is not affected: its region is in absolute user space.
+
+### `CmykOutputIntent`
+
+```csharp
+ResolvedColorSpace? CmykOutputIntent
+```
+
+The CMYK output-intent colour space to convert <b>DeviceCMYK</b> vector fills, strokes and glyphs through, instead of the naive subtractive math (3.37.0, #61). ICCBased /N 4 fills always use their own embedded profile regardless of this; this governs plain DeviceCMYK. Null (the default) keeps DeviceCMYK on the naive path. The library's document-level render helpers set this from the document's `/OutputIntents` when the caller left it null; an explicit value here always wins.
+
+### `CjkFallbackFont`
+
+```csharp
+Chuvadi.Pdf.Fonts.Rendering.FallbackFont? CjkFallbackFont
+```
+
+A caller-supplied fallback face for code points the resolved PDF font has no glyph for — chiefly non-embedded CJK text relying on a predefined CMap, which the library has no bundled glyph source for (3.37.0, #69). Opt-in: null (the default) keeps today's behaviour (such text draws nothing). The library bundles no CJK face itself; the caller supplies one via `Chuvadi.Pdf.Fonts.Rendering.FallbackFont`.
 
 ## Methods
 

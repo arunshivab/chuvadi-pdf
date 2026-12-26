@@ -66,6 +66,17 @@ public sealed class Jbig2GenericRegionTests
         AssertSamePixels(source, decoded);
     }
 
+    [Fact]
+    public void RoundTrip_ExtendedTemplate_Recovers()
+    {
+        // GBTEMPLATE 0 with EXTTEMPLATE 1: the 12-AT-pixel extended template (§6.2.5.3).
+        // The codeStreamTest1 TT7 conformance stream exercises this template for real.
+        Jbig2Bitmap source = RandomBitmap(40, 30, seed: 77, density: 0.33);
+        Jbig2Bitmap decoded = RoundTrip(
+            source, GenericRegion.ExtendedTemplate0, GenericRegion.DefaultAt(GenericRegion.ExtendedTemplate0), tpgdon: false);
+        AssertSamePixels(source, decoded);
+    }
+
     private static Jbig2Bitmap RoundTrip(Jbig2Bitmap source, int template, TemplatePixel[] at, bool tpgdon)
     {
         byte[] coded = GenericRegion.Encode(source, template, at, tpgdon);

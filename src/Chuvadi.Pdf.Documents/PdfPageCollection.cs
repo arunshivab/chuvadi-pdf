@@ -68,7 +68,8 @@ public sealed class PdfPageCollection : IReadOnlyList<PdfPage>
         Func<PdfDictionary?>? structTreeRoot = null,
         Func<PdfDictionary?>? acroForm = null,
         Action<string>? warn = null,
-        bool walkIfLooped = false)
+        bool walkIfLooped = false,
+        int objectCeiling = 0)
     {
         _structTreeRoot = structTreeRoot;
         _acroForm = acroForm;
@@ -81,11 +82,23 @@ public sealed class PdfPageCollection : IReadOnlyList<PdfPage>
         // nothing is allocated per page until it is accessed.
         _count = Math.Max(0, CountOf(_pagesRoot));
 
-        if (walkIfLooped)
+        // IO-02 (3.37.0, D-434): /Count is attacker-controlled and Count is
+        // reported from it without traversing the tree. A file cannot hold more
+        // page leaves than it declares indirect objects, so a /Count above that
+        // object ceiling (the trailer /Size) is provably false — without this a
+        // tiny file claiming /Count 5000000 has callers allocate for five
+        // million pages. When the claim exceeds the ceiling the real count comes
+        // from walking the tree once (bounded by the depth guard and the cycle
+        // check), the same correction the loop case makes. Honest files (/Count
+        // within the ceiling) never walk here, so lazy open is preserved.
+        bool countExceedsCeiling = objectCeiling > 0 && _count > objectCeiling;
+
+        if (walkIfLooped || countExceedsCeiling)
         {
             // 3.34.0 (#52g): with RepairIfDamaged the tree is walked once;
             // when it loops, the pages found are the document's pages and
-            // /Count is not used.
+            // /Count is not used. 3.37.0 (IO-02): the same single walk also
+            // corrects an implausibly large /Count.
             bool looped = false;
             List<PdfDictionary> leaves = new List<PdfDictionary>();
             try
@@ -109,6 +122,17 @@ public sealed class PdfPageCollection : IReadOnlyList<PdfPage>
                 _walked = leaves;
                 _warn?.Invoke(string.Create(CultureInfo.InvariantCulture,
                     $"The page tree loops back on itself; the looping /Kids entries were skipped and the pages counted by walking the tree: {leaves.Count} page(s), where /Count says {_count}."));
+                _count = leaves.Count;
+            }
+            else if (countExceedsCeiling)
+            {
+                // IO-02: the walk reached the real pages (the reachable count,
+                // never the fabricated number). If the walk was cut short by
+                // damage this is the reachable prefix — still fail-closed, as it
+                // never over-reports.
+                _walked = leaves;
+                _warn?.Invoke(string.Create(CultureInfo.InvariantCulture,
+                    $"The page tree's /Count ({_count}) exceeds the {objectCeiling} object(s) the file declares; counted {leaves.Count} page(s) by walking the tree."));
                 _count = leaves.Count;
             }
         }
@@ -245,13 +269,13 @@ public sealed class PdfPageCollection : IReadOnlyList<PdfPage>
                 continue;
             }
 
-            PdfName? kidType = kidDict.Type;
+            PageNodeKind kind = Classify(kidDict);
 
-            if (kidType == PdfName.Page)
+            if (kind == PageNodeKind.Leaf)
             {
                 yield return kidDict;
             }
-            else if (kidType == PdfName.Pages)
+            else if (kind == PageNodeKind.Intermediate)
             {
                 // 3.34.0 (#52g): a node that is its own ancestor is skipped.
                 if (ReferenceEquals(kidDict, frame.Node) || ancestors.Contains(kidDict))
@@ -322,6 +346,44 @@ public sealed class PdfPageCollection : IReadOnlyList<PdfPage>
             ? value.Value
             : 0;
 
+    // DOC-03 (3.37.0, D-434): /Type is required on page tree nodes, but real
+    // files omit it. Rather than dropping such a page (the former behaviour:
+    // a missing /Type counted toward the offset but was never returned, so the
+    // page could not be reached), classify a node by structure when /Type is
+    // absent — a node with /Kids is an intermediate /Pages node, otherwise a
+    // /Page leaf. A node carrying some other /Type is left unclassified and
+    // handled as before.
+    private PageNodeKind Classify(PdfDictionary node)
+    {
+        PdfName? type = node.Type;
+        if (type == PdfName.Page)
+        {
+            return PageNodeKind.Leaf;
+        }
+
+        if (type == PdfName.Pages)
+        {
+            return PageNodeKind.Intermediate;
+        }
+
+        if (type is null)
+        {
+            return KidsOf(node) is not null ? PageNodeKind.Intermediate : PageNodeKind.Leaf;
+        }
+
+        return PageNodeKind.Other;
+    }
+
+    // How a page tree node is treated during traversal: a page leaf, an
+    // intermediate /Pages node to descend into, or some other dictionary that
+    // is neither (skipped).
+    private enum PageNodeKind
+    {
+        Leaf,
+        Intermediate,
+        Other,
+    }
+
     // ── Private: page tree traversal ──────────────────────────────────────
 
     /// <summary>
@@ -370,9 +432,9 @@ public sealed class PdfPageCollection : IReadOnlyList<PdfPage>
                     continue;
                 }
 
-                PdfName? kidType = kidDict.Type;
+                PageNodeKind kind = Classify(kidDict);
 
-                if (kidType == PdfName.Page)
+                if (kind == PageNodeKind.Leaf)
                 {
                     if (localOffset == targetIndex)
                     {
@@ -381,7 +443,7 @@ public sealed class PdfPageCollection : IReadOnlyList<PdfPage>
 
                     localOffset++;
                 }
-                else if (kidType == PdfName.Pages)
+                else if (kind == PageNodeKind.Intermediate)
                 {
                     // 3.34.0 (#52g): a node that is its own ancestor is skipped
                     // and holds no pages.

@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Primitives;
 
 namespace Chuvadi.Pdf.Operations;
@@ -20,6 +21,10 @@ namespace Chuvadi.Pdf.Operations;
 /// </summary>
 public static class DocumentInfo
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Apply(Stream output, PdfDocument document, string? title, string? author, string? subject, string? keywords) => Apply(output, document, title, author, subject, keywords, null, false);
+
     /// <summary>
     /// Writes <paramref name="document"/> to <paramref name="output"/> with the
     /// given information-dictionary entries applied. Any parameter left null is
@@ -32,16 +37,24 @@ public static class DocumentInfo
     /// <param name="author">New /Author, or null to leave unchanged.</param>
     /// <param name="subject">New /Subject, or null to leave unchanged.</param>
     /// <param name="keywords">New /Keywords, or null to leave unchanged.</param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// </param>
     /// <exception cref="ArgumentNullException">
     /// Thrown when <paramref name="output"/> or <paramref name="document"/> is null.
     /// </exception>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
     public static void Apply(
         Stream output,
         PdfDocument document,
         string? title = null,
         string? author = null,
         string? subject = null,
-        string? keywords = null)
+        string? keywords = null,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "updated", () =>
         {
@@ -77,8 +90,8 @@ public static class DocumentInfo
             rewriter.AddObject(infoId, info);
             rewriter.SetTrailerEntry(PdfName.Info, new PdfReference(infoId));
 
-            rewriter.Write(output);
-        });
+            rewriter.Write(output, preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     private static void AddIfSet(Dictionary<string, string?> map, string key, string? value)

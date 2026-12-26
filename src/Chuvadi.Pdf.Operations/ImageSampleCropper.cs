@@ -560,6 +560,27 @@ internal static class ImageSampleCropper
                     return false;
                 }
 
+                // RED-07/RED-06 (3.37.0): a four-component (CMYK) JPEG decodes to
+                // its CMYK channels as stored and KEEPS its colour space, so
+                // blanking re-encodes CMYK and off-box pixels keep their exact
+                // bytes. Decoding every DCTDecode image to RGB (below) shifted a
+                // CMYK image's colour across the whole frame, not just inside the
+                // box. The source /Decode (where the Adobe inversion convention
+                // lives) is preserved, not nulled.
+                if (comps == 4)
+                {
+                    byte[]? cmyk = Chuvadi.Pdf.Images.JpegDecoder.DecodeCmykSamples(samples, out int cmykWidth, out int cmykHeight);
+                    if (cmyk is null || cmykWidth != src.Width || cmykHeight != src.Height
+                        || cmyk.LongLength < (long)src.Width * src.Height * 4)
+                    {
+                        return false;
+                    }
+
+                    samples = cmyk;
+                    bpc = 8;
+                    return true;
+                }
+
                 Chuvadi.Pdf.Images.ImageFrame frame = Chuvadi.Pdf.Images.JpegDecoder.Decode(samples);
                 if (frame.Pixels.Width != src.Width || frame.Pixels.Height != src.Height)
                 {

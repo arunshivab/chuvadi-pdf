@@ -11,6 +11,7 @@ using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.IO;
 using Chuvadi.Pdf.Objects;
 using Chuvadi.Pdf.Primitives;
+using Chuvadi.Pdf.TestSupport;
 using FluentAssertions;
 using Xunit;
 
@@ -232,6 +233,17 @@ public sealed class RedactorTests
             using (PdfDocument result = PdfDocument.Open(output, leaveOpen: true))
             {
                 result.PageCount.Should().Be(3);
+
+                // D-501 §C: PageCount==3 alone passed even if nothing was
+                // redacted. Assert the TARGET page lost its secret and the
+                // others kept theirs.
+                Chuvadi.Pdf.Text.TextExtractor extractor = new Chuvadi.Pdf.Text.TextExtractor(result.Objects);
+                extractor.ExtractText(result.Pages[1]).Should().NotContain("SECRET",
+                    "the targeted page's covered text must be removed");
+                extractor.ExtractText(result.Pages[0]).Should().Contain("SECRET",
+                    "a non-targeted page must be untouched");
+                extractor.ExtractText(result.Pages[2]).Should().Contain("SECRET",
+                    "a non-targeted page must be untouched");
             }
         }
     }
@@ -250,6 +262,18 @@ public sealed class RedactorTests
         byte[] parallel = RunRedaction(maxDegreeOfParallelism: -1);
 
         parallel.Should().Equal(sequential);
+
+        // D-501 §C: two no-op outputs are also byte-identical. Prove the
+        // redaction actually happened — the covered "SECRET_" text (at Td 100
+        // 100, inside the 90,90,200,30 rect on every page) is gone — with a
+        // positive control on a freshly built input.
+        using (MemoryStream input = BuildMultiPageTextPdf(4))
+        {
+            PdfFileOracle.Read(input.ToArray()).Contains("SECRET_").Should().BeTrue("positive control");
+        }
+
+        PdfFileOracle.Read(sequential).Contains("SECRET_").Should().BeFalse(
+            "the covered text must be removed, not merely written identically by both code paths");
     }
 
     private static byte[] RunRedaction(int maxDegreeOfParallelism)

@@ -93,6 +93,7 @@ internal static class BilevelPageWriter
             new RenderOptions
             {
                 Dpi = dpi,
+                CmykOutputIntent = Chuvadi.Pdf.Content.OutputIntentCmyk.Resolve(document.CmykOutputIntentProfile, document.Objects),
                 ApplyPageRotation = true,
             });
 

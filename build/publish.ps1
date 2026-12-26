@@ -1,82 +1,30 @@
 ﻿<#
 .SYNOPSIS
-    Publishes the packed Chuvadi NuGet packages to a feed (nuget.org by default).
+    Disabled: Chuvadi is distributed commercially and is not published to
+    nuget.org (D-727).
 
 .DESCRIPTION
-    Pushes every .nupkg in the package directory to the target source.
-    Uses --skip-duplicate so re-running after a partial failure is safe:
-    versions already on the feed are left untouched (NuGet versions are
-    immutable once published).
+    This script previously pushed the packed Chuvadi NuGet packages to a public
+    feed (nuget.org by default). Chuvadi is now a commercial product with no
+    public-feed distribution, so public pushing is disabled. Running this script
+    refuses and does nothing.
 
-    Publish order does not matter to NuGet, but the meta-package (Chuvadi.Pdf)
-    and any package depending on others should ideally be pushed after its
-    dependencies are live; --skip-duplicate plus retry handles transient races.
+    Distribution is instead:
+      * local folder feeds — build\pack.ps1 produces the .nupkg files, then
+        they are flat-copied into the local feeds (see docs\DISTRIBUTION.md);
+      * GitHub release assets — build\release-assets.ps1.
 
-.PARAMETER ApiKey
-    The nuget.org (or other feed) API key. Treat as a secret; prefer passing
-    via an environment variable rather than inline on the command line.
-
-.PARAMETER Source
-    The push source. Default: nuget.org.
-
-.PARAMETER PackageDir
-    Folder containing the .nupkg files. Default: artifacts\nupkg.
-
-.PARAMETER DryRun
-    List what would be pushed without pushing.
-
-.EXAMPLE
-    .\build\publish.ps1 -ApiKey $env:NUGET_API_KEY
+    The file is kept (rather than removed) so the change is visible in history.
+    Do not re-enable a public push without an explicit decision from Arun.
 #>
 param(
     [string] $ApiKey,
-    [string] $Source = "https://api.nuget.org/v3/index.json",
-    [string] $PackageDir = "artifacts\nupkg",
+    [string] $Source,
+    [string] $PackageDir,
     [switch] $DryRun
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$root = Split-Path -Parent $PSScriptRoot
-Set-Location $root
-
-if (-not (Test-Path $PackageDir)) {
-    throw "Package directory '$PackageDir' not found. Run build\pack.ps1 first."
-}
-
-$packages = Get-ChildItem $PackageDir -Filter *.nupkg
-if ($packages.Count -eq 0) {
-    throw "No .nupkg files in '$PackageDir'. Run build\pack.ps1 first."
-}
-
-Write-Host "Chuvadi publish" -ForegroundColor Cyan
-Write-Host "  Source   : $Source" -ForegroundColor Gray
-Write-Host "  Packages : $($packages.Count)" -ForegroundColor Gray
-Write-Host ""
-
-foreach ($pkg in $packages) {
-    if ($DryRun) {
-        Write-Host "  WOULD PUSH  $($pkg.Name)" -ForegroundColor DarkYellow
-        continue
-    }
-
-    Write-Host "  Pushing $($pkg.Name)..." -ForegroundColor Gray
-    $pushArgs = @('nuget', 'push', $pkg.FullName, '--source', $Source)
-    if (-not [string]::IsNullOrWhiteSpace($ApiKey)) {
-        $pushArgs += @('--api-key', $ApiKey)
-    }
-    # --skip-duplicate is only supported for server feeds, not local folder feeds.
-    if ($Source -match '^https?://') {
-        $pushArgs += '--skip-duplicate'
-    }
-    dotnet @pushArgs
-    if ($LASTEXITCODE -ne 0) { throw "Push failed for $($pkg.Name)." }
-}
-
-Write-Host ""
-if ($DryRun) {
-    Write-Host "Dry run complete - nothing pushed." -ForegroundColor Cyan
-} else {
-    Write-Host "All packages pushed to $Source." -ForegroundColor Green
-}
+throw "build\publish.ps1 is disabled (D-727): Chuvadi is distributed commercially and is not published to nuget.org. Use build\pack.ps1 for the local feeds and build\release-assets.ps1 for the GitHub release assets (see docs\DISTRIBUTION.md)."

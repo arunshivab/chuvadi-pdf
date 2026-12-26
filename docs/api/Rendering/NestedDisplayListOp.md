@@ -76,6 +76,22 @@ bool Isolated
 
 Gets whether the group is isolated (`/I true`): its layer starts transparent rather than from what is under it (PDF 32000-1:2008 §11.4.5). Meaningful only when `Layered`. Since 3.35.0.
 
+### `BlendSpace`
+
+```csharp
+GroupBlendSpace BlendSpace
+```
+
+Gets the colour space the group is blended and composited in (its `/CS` entry, PDF 32000-1:2008 §11.4.7). `GroupBlendSpace.Rgb` (the default) reproduces the behaviour of every release before 3.37.0; `GroupBlendSpace.Cmyk` makes an isolated layered group accumulate in CMYK so separable blend modes act per channel. Meaningful only when `Layered`. Since 3.37.0 (#68).
+
+### `ShapeEngaged`
+
+```csharp
+bool ShapeEngaged
+```
+
+Gets whether this group needs shape-channel compositing (#68 cp39, D-460): true when it is a knockout group or its subtree paints anything under `/AIS`, so shape and opacity must be tracked separately for an exact result. False (the default) means every release's ordinary layer path applies and output is unchanged. Meaningful only when `Layered`. Since 3.37.0.
+
 ---
 
 _Source: [`src/Chuvadi.Pdf.Rendering.Raster/NestedDisplayListOp.cs`](../../../src/Chuvadi.Pdf.Rendering.Raster/NestedDisplayListOp.cs)_

@@ -139,13 +139,16 @@ public sealed class RedactionVerification
 /// <see cref="ExtractWithin"/> on any document to list what a region holds.
 /// </summary>
 /// <remarks>
-/// Text is matched per glyph on an approximate ink box (the middle 80% of the
-/// glyph's advance, from the baseline to 0.7 em), so a neighbouring glyph
-/// that merely abuts a rectangle is not reported. Invisible text (render mode
-/// 3 or clip-only) and fully transparent paint are not reported. A shading
-/// is reported when its clip covers part of a region (3.35.0; before, shadings
-/// were not reported). <see cref="RedactionVerifier.VerifyPatterns"/> checks a
-/// pattern redaction (3.35.0).
+/// Text is matched per glyph on the same box the redactor uses to decide
+/// removal (the middle of the glyph's advance, 0.2–0.8, from just below the
+/// baseline to 0.7 em), so a neighbouring glyph that merely abuts a rectangle
+/// is not reported and a glyph the redactor would not remove does not raise a
+/// false alarm. Invisible and clip-only text (render modes 3 and 7) <em>are</em>
+/// reported (3.37.0, D-434 / RED-09): their bytes are still extractable, so
+/// unremoved invisible text in a region is a leak. Fully transparent paint is
+/// not reported. A shading is reported when its clip covers part of a region
+/// (3.35.0). <see cref="RedactionVerifier.VerifyPatterns"/> checks a pattern
+/// redaction (3.35.0).
 /// </remarks>
 public static class RedactionVerifier
 {
@@ -659,33 +662,96 @@ public static class RedactionVerifier
     private static void InspectText(
         TextOp t, AffineMatrix outer, int pageIndex, List<RectangleF> regions, List<RedactionSurvivor> into)
     {
-        if (t.RenderingMode is TextRenderingMode.Invisible or TextRenderingMode.Clip)
-        {
-            return;
-        }
-
+        // 3.37.0 (D-434, Tier 0 / RED-09): invisible and clip-mode text are no
+        // longer skipped. Their glyph bytes are still extractable (copy, search,
+        // the OCR layer under a scan), so unremoved invisible text in a region
+        // is a real redaction leak the verifier must report, not pass as clean.
         AffineMatrix m = t.Transform.Multiply(outer);
+
+        // D-508 F-2: the verifier must decide survival with the SAME writing-mode
+        // rule as the redactor. A horizontal font uses the horizontal band; a
+        // vertical font uses a vertical column (±0.6 em, matching the redactor's
+        // columnHalf); a composite font whose /WMode is INDETERMINATE (dictionary
+        // names a mode the embedded CMap body does not) is fail-closed — a glyph
+        // survives if it meets the region under EITHER cell. Without this a
+        // vertical or indeterminate glyph the redactor would remove could sit in
+        // the box one way and be missed here, so "verifier clean" would lie.
+        bool vertical = t.Font?.IsVertical ?? false;
+        bool indeterminate = t.Font?.IsVerticalIndeterminate ?? false;
+        bool testBand = indeterminate || !vertical;
+        bool testColumn = indeterminate || vertical;
+        double columnHalf = Math.Abs(t.FontSize) * 0.6;
+
         foreach (DisplayListGlyph g in t.Glyphs)
         {
-            if (string.IsNullOrWhiteSpace(g.Unicode) || g.Advance <= 0)
+            if (string.IsNullOrWhiteSpace(g.Unicode))
             {
                 continue;
             }
 
-            double x0 = g.X + (g.Advance * 0.1);
-            double x1 = g.X + (g.Advance * 0.9);
-            double y0 = g.Y;
-            double y1 = g.Y + (t.FontSize * 0.7);
-            List<(double X, double Y)> quad = Quad(m, x0, y0, x1, y1);
-            foreach (RectangleF r in regions)
+            // Horizontal band (3.37.0, D-434 / RED-09): the middle of the advance
+            // (0.2..0.8) from just below the baseline to 0.7 em — the box the
+            // redactor's PatternLocator uses, so "clean" means "nothing the
+            // redactor would remove remains" and a wide advance (the pdfLaTeX "D")
+            // does not raise a false alarm.
+            double advance = Math.Abs(g.Advance) > 0 ? g.Advance : t.FontSize * 0.5;
+            bool hit = false;
+            RectangleF bounds = default;
+
+            if (testBand)
             {
-                if (PolygonMeetsRect(quad, r))
+                double x0 = g.X + (advance * 0.2);
+                double x1 = g.X + (advance * 0.8);
+                double y0 = g.Y - (t.FontSize * 0.15);
+                double y1 = g.Y + (t.FontSize * 0.7);
+                List<(double X, double Y)> quad = Quad(m, x0, y0, x1, y1);
+                if (MeetsAny(quad, regions))
                 {
-                    into.Add(new RedactionSurvivor(pageIndex, RedactionSurvivorKind.Text, Bounds(quad), g.Unicode));
-                    break;
+                    hit = true;
+                    bounds = Bounds(quad);
                 }
             }
+
+            if (!hit && testColumn)
+            {
+                // Vertical column (matches the redactor's vertical cell): ±0.6 em
+                // about the glyph origin, spanning this code's vertical advance
+                // below the origin. For the vertical layout each glyph is its own
+                // op at the origin with Advance = the vertical advance; for an
+                // indeterminate (horizontally laid) run the advance is the em
+                // fallback, a generous column at the glyph's position.
+                double vadv = Math.Abs(g.Advance) > 0 ? Math.Abs(g.Advance) : Math.Abs(t.FontSize);
+                double cx0 = g.X - columnHalf;
+                double cx1 = g.X + columnHalf;
+                double cy0 = g.Y - vadv;
+                double cy1 = g.Y;
+                List<(double X, double Y)> cquad = Quad(m, cx0, cy0, cx1, cy1);
+                if (MeetsAny(cquad, regions))
+                {
+                    hit = true;
+                    bounds = Bounds(cquad);
+                }
+            }
+
+            if (hit)
+            {
+                into.Add(new RedactionSurvivor(pageIndex, RedactionSurvivorKind.Text, bounds, g.Unicode));
+            }
         }
+    }
+
+    // True when the quad meets any of the regions.
+    private static bool MeetsAny(List<(double X, double Y)> quad, List<RectangleF> regions)
+    {
+        foreach (RectangleF r in regions)
+        {
+            if (PolygonMeetsRect(quad, r))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void InspectPath(

@@ -145,6 +145,30 @@ internal sealed class BuilderGraphicsState
     /// <summary>Active soft mask (ExtGState /SMask), or null when none.</summary>
     public RasterSoftMaskInfo? SoftMask { get; set; }
 
+    /// <summary>
+    /// ExtGState <c>/AIS</c> (alpha-is-shape, PDF §11.3.7.3): when true the
+    /// constant alpha and soft mask are interpreted as shape rather than
+    /// opacity. Carried for #68 cp39 shape-channel compositing (D-460). Since 3.37.0.
+    /// </summary>
+    public bool AlphaIsShape { get; set; }
+
+    /// <summary>
+    /// ExtGState <c>/op</c> — fill (non-stroking) overprint on (PDF §8.6.3). When
+    /// true, a CMYK-composited fill leaves the colorants it does not paint at the
+    /// backdrop value. Since 3.37.0.
+    /// </summary>
+    public bool FillOverprint { get; set; }
+
+    /// <summary>
+    /// ExtGState <c>/OP</c> — stroke overprint on (PDF §8.6.3). Since 3.37.0.
+    /// </summary>
+    public bool StrokeOverprint { get; set; }
+
+    /// <summary>
+    /// ExtGState <c>/OPM</c> — overprint mode, 0 or 1 (PDF §8.6.3.2). Since 3.37.0.
+    /// </summary>
+    public int OverprintMode { get; set; }
+
     /// <summary>Parsed Type 3 font for the current font resource, or null.</summary>
     public Type3Font? Type3 { get; set; }
 
@@ -205,6 +229,10 @@ internal sealed class BuilderGraphicsState
             StrokeAlpha = StrokeAlpha,
             BlendMode = BlendMode,
             SoftMask = SoftMask,
+            AlphaIsShape = AlphaIsShape,
+            FillOverprint = FillOverprint,
+            StrokeOverprint = StrokeOverprint,
+            OverprintMode = OverprintMode,
             Type3 = Type3,
             FillPattern = FillPattern,
             StrokePattern = StrokePattern,

@@ -11,6 +11,7 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.IO;
 using Chuvadi.Pdf.Objects;
@@ -28,14 +29,29 @@ namespace Chuvadi.Pdf.Annotations;
 /// </remarks>
 public static class AnnotationWriter
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Add(Stream output, PdfDocument document, IEnumerable<PdfAnnotation> annotations) => Add(output, document, annotations, null, false);
+
     /// <summary>
     /// Writes <paramref name="document"/> with the given annotations added to
     /// <paramref name="output"/>.
     /// </summary>
+    /// <param name="output">The stream the annotated document is written to.</param>
+    /// <param name="document">The source document.</param>
+    /// <param name="annotations">The annotations to add.</param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// </param>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
     public static void Add(
         Stream output,
         PdfDocument document,
-        IEnumerable<PdfAnnotation> annotations)
+        IEnumerable<PdfAnnotation> annotations,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "annotated", () =>
         {
@@ -114,8 +130,20 @@ public static class AnnotationWriter
             }
 
             PdfDictionary trailer = BuildTrailer(document);
-            PdfWriter.Write(output, allObjects, trailer);
-        });
+
+            // 3.37.0 (D-421, IO-04 / 0.10c): adding annotations rewrites the file
+            // and does not carry the tag tree, so warn when the source is tagged.
+            if (document.StructTreeRoot is not null && document.OnWarning is Action<PdfWarning> receiver)
+            {
+                receiver(new PdfWarning(
+                    PdfWarningKind.StructureTreeDropped,
+                    null,
+                    "StructTreeRoot",
+                    "the document's tag tree (PDF/UA structure) is not carried into the annotated output."));
+            }
+
+            PdfWriter.Write(output, allObjects, trailer, null, preserveEncryption: preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // ── Dictionary builders ───────────────────────────────────────────────
@@ -398,8 +426,20 @@ public static class AnnotationWriter
     private static void PreloadAllObjects(PdfDocument document)
     {
         HashSet<int> visited = new HashSet<int>();
-        int pageCount = document.PageCount;
 
+        // ANN-01 (3.37.0, D-434): the rebuild in Add carries every object in the
+        // store except the rewritten pages, so each object that must survive has
+        // to be resolved into the store first. Walking only the page graph (as
+        // before) left the catalog-side structures unloaded on a lazily-read
+        // document — bookmarks (/Outlines), named destinations (/Names), page
+        // labels, /Lang, the form (/AcroForm) and the structure tree — so the
+        // carried-over catalog kept its /Outlines reference while the outline
+        // objects were absent, writing a file with dangling references (dropped
+        // bookmarks). Visiting from the catalog loads the whole catalog-reachable
+        // graph, so all of it is carried through.
+        Visit(document.Objects, document.Catalog, visited);
+
+        int pageCount = document.PageCount;
         for (int i = 0; i < pageCount; i++)
         {
             PdfPage page = document.Pages[i];

@@ -26,7 +26,12 @@ public static class CommonPatterns
     /// <summary>
     /// US phone number. Matches (XXX) XXX-XXXX, XXX-XXX-XXXX, and XXX.XXX.XXXX.
     /// </summary>
-    public const string UsPhone = @"\b(?:\(\d{3}\)\s?|\d{3}[-.])\d{3}[-.]\d{4}\b";
+    // 3.37.0 (D-434, Tier 0 / RED-20): the boundary belongs on the digit branch
+    // only. A leading \b before "(" never matches — "(" is a non-word character,
+    // so there is no word boundary there — which is why "(555) 123-4567" was
+    // never caught. The parenthesised branch instead guards against a preceding
+    // digit with a look-behind.
+    public const string UsPhone = @"(?:(?<!\d)\(\d{3}\)[\s.]?|\b\d{3}[-.])\d{3}[-.]\d{4}\b";
 
     /// <summary>
     /// Email address. RFC-5322 inspired but conservative enough to avoid false positives.

@@ -14,7 +14,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Chuvadi.Pdf.Fonts;
 
@@ -34,6 +36,14 @@ namespace Chuvadi.Pdf.Fonts;
 public readonly record struct CodespaceRange(int Lo, int Hi, int ByteCount);
 
 /// <summary>
+/// A <c>cidrange</c>/<c>cidchar</c> entry of an embedded CMap: character codes
+/// <see cref="Lo"/>..<see cref="Hi"/> map to CIDs starting at <see cref="StartCid"/>
+/// (so code <c>c</c> maps to <c>StartCid + (c - Lo)</c>). A single <c>cidchar</c>
+/// is the degenerate range with <see cref="Lo"/> == <see cref="Hi"/>.
+/// </summary>
+public readonly record struct CidRange(int Lo, int Hi, int StartCid, int ByteCount);
+
+/// <summary>
 /// The full result of parsing a ToUnicode CMap: the bf-char/bf-range mappings
 /// and the declared codespace ranges.
 /// </summary>
@@ -44,6 +54,20 @@ public sealed class CMapParseResult
 
     /// <summary>Declared codespace ranges from begincodespacerange sections.</summary>
     public required IReadOnlyList<CodespaceRange> CodespaceRanges { get; init; }
+
+    /// <summary>
+    /// The <c>cidrange</c>/<c>cidchar</c> entries (code → CID), for an embedded
+    /// <c>/Encoding</c> CMap. Empty for a ToUnicode CMap (which has no CID map).
+    /// </summary>
+    public IReadOnlyList<CidRange> CidRanges { get; init; } = System.Array.Empty<CidRange>();
+
+    /// <summary>
+    /// The CMap body's <c>/WMode</c> writing-mode entry (0 = horizontal,
+    /// 1 = vertical) read from its tokens, or <c>null</c> when the body does
+    /// not declare it (the CMap default is then 0). Comments are ignored and
+    /// any whitespace is allowed between the name and its value (D-502 N-1a).
+    /// </summary>
+    public int? WMode { get; init; }
 }
 
 /// <summary>
@@ -133,11 +157,220 @@ public sealed class CMapParser
         List<CodespaceRange> ranges = new List<CodespaceRange>();
         ParseCodespaceRanges(ranges);
 
+        List<CidRange> cidRanges = new List<CidRange>();
+        ParseCidRanges(cidRanges);
+        ParseCidChars(cidRanges);
+
         return new CMapParseResult
         {
             Mapping = mapping,
             CodespaceRanges = ranges,
+            CidRanges = cidRanges,
+            WMode = ParseWMode(),
         };
+    }
+
+    /// <summary>
+    /// Reads the CMap body's <c>/WMode</c> entry (0 = horizontal, 1 = vertical)
+    /// as a token, or returns <c>null</c> when the body does not declare it.
+    /// </summary>
+    /// <remarks>
+    /// D-502 N-1a: the previous substring test <c>Contains("/WMode 1")</c>
+    /// missed a tab, a newline or a second space between the name and its
+    /// value, and matched a <c>/WMode 1</c> written inside a <c>%</c> comment.
+    /// Comments are stripped first (a <c>%</c> runs to the end of its line) and
+    /// the value is read across any PostScript whitespace, so every legal
+    /// spelling is caught and a commented-out one is not.
+    /// </remarks>
+    public int? ParseWMode()
+    {
+        StringBuilder sb = new StringBuilder(_content.Length);
+        bool inComment = false;
+        foreach (char c in _content)
+        {
+            if (inComment)
+            {
+                if (c == '\n' || c == '\r')
+                {
+                    inComment = false;
+                    sb.Append(c);
+                }
+
+                continue;
+            }
+
+            if (c == '%')
+            {
+                inComment = true;
+                continue;
+            }
+
+            sb.Append(c);
+        }
+
+        Match match = Regex.Match(sb.ToString(), @"/WMode\s+(\d+)");
+        if (match.Success
+            && int.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int wmode))
+        {
+            return wmode;
+        }
+
+        return null;
+    }
+
+    // ── cidrange / cidchar ──────────────────────────────────────────────────
+
+    private void ParseCidRanges(List<CidRange> result)
+    {
+        // N begincidrange   <srcLo> <srcHi> dstCid   ...   endcidrange
+        int searchFrom = 0;
+        while (true)
+        {
+            int beginIdx = _content.IndexOf("begincidrange", searchFrom, StringComparison.Ordinal);
+            if (beginIdx < 0)
+            {
+                break;
+            }
+
+            int endIdx = _content.IndexOf("endcidrange", beginIdx, StringComparison.Ordinal);
+            if (endIdx < 0)
+            {
+                break;
+            }
+
+            ParseCidRangeSection(_content[(beginIdx + "begincidrange".Length)..endIdx], result);
+            searchFrom = endIdx + "endcidrange".Length;
+        }
+    }
+
+    private static void ParseCidRangeSection(string section, List<CidRange> result)
+    {
+        int pos = 0;
+        while (pos < section.Length)
+        {
+            if (!NextHex(section, ref pos, out string loHex))
+            {
+                break;
+            }
+
+            if (!NextHex(section, ref pos, out string hiHex))
+            {
+                break;
+            }
+
+            if (!NextInt(section, ref pos, out int startCid))
+            {
+                break;
+            }
+
+            int lo = ParseHexCode(loHex);
+            int hi = ParseHexCode(hiHex);
+            int bytes = (loHex.Length + 1) / 2;
+            if (lo >= 0 && hi >= 0 && hi >= lo && bytes >= 1)
+            {
+                result.Add(new CidRange(lo, hi, startCid, bytes));
+            }
+        }
+    }
+
+    private void ParseCidChars(List<CidRange> result)
+    {
+        // N begincidchar   <srcCode> dstCid   ...   endcidchar
+        int searchFrom = 0;
+        while (true)
+        {
+            int beginIdx = _content.IndexOf("begincidchar", searchFrom, StringComparison.Ordinal);
+            if (beginIdx < 0)
+            {
+                break;
+            }
+
+            int endIdx = _content.IndexOf("endcidchar", beginIdx, StringComparison.Ordinal);
+            if (endIdx < 0)
+            {
+                break;
+            }
+
+            string section = _content[(beginIdx + "begincidchar".Length)..endIdx];
+            int pos = 0;
+            while (pos < section.Length)
+            {
+                if (!NextHex(section, ref pos, out string codeHex) || !NextInt(section, ref pos, out int cid))
+                {
+                    break;
+                }
+
+                int code = ParseHexCode(codeHex);
+                int bytes = (codeHex.Length + 1) / 2;
+                if (code >= 0 && bytes >= 1)
+                {
+                    result.Add(new CidRange(code, code, cid, bytes));
+                }
+            }
+
+            searchFrom = endIdx + "endcidchar".Length;
+        }
+    }
+
+    // Reads the next <hex> token from pos; advances pos past it.
+    private static bool NextHex(string s, ref int pos, out string hex)
+    {
+        hex = string.Empty;
+        int lt = s.IndexOf('<', pos);
+        if (lt < 0)
+        {
+            return false;
+        }
+
+        int gt = s.IndexOf('>', lt);
+        if (gt < 0)
+        {
+            return false;
+        }
+
+        hex = s[(lt + 1)..gt].Trim();
+        pos = gt + 1;
+        return true;
+    }
+
+    // Reads the next decimal integer token from pos; advances pos past it.
+    private static bool NextInt(string s, ref int pos, out int value)
+    {
+        value = 0;
+        int i = pos;
+        while (i < s.Length && !char.IsDigit(s[i]) && s[i] != '-')
+        {
+            if (s[i] == '<')
+            {
+                return false;
+            }
+
+            i++;
+        }
+
+        int start = i;
+        if (i < s.Length && s[i] == '-')
+        {
+            i++;
+        }
+
+        while (i < s.Length && char.IsDigit(s[i]))
+        {
+            i++;
+        }
+
+        if (i == start || (i == start + 1 && s[start] == '-'))
+        {
+            return false;
+        }
+
+        if (!int.TryParse(s[start..i], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out value))
+        {
+            return false;
+        }
+
+        pos = i;
+        return true;
     }
 
     // ── codespacerange ────────────────────────────────────────────────────

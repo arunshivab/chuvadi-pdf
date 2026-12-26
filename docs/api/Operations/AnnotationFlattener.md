@@ -19,6 +19,16 @@ Each baked appearance is placed per ISO 32000-1 §12.5.5: the appearance's `/BBo
 __static__
 
 ```csharp
+static void Flatten(Stream output, PdfDocument document, AnnotationFlattenOptions options) => Flatten(output, document, options, null, false)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `Flatten`
+
+__static__
+
+```csharp
 static void Flatten(Stream output, PdfDocument document) => Flatten(output, document, AnnotationFlattenOptions.Default)
 ```
 
@@ -29,7 +39,7 @@ Flattens the document with `AnnotationFlattenOptions.Default` and writes the res
 __static__
 
 ```csharp
-static void Flatten(Stream output, PdfDocument document, AnnotationFlattenOptions options)
+static void Flatten(Stream output, PdfDocument document, AnnotationFlattenOptions options, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false)
 ```
 
 Flattens the document using `options` and writes the result to `output`. <exception cref="ArgumentException"> `AnnotationFlattenOptions.Mode` is not null, `AnnotationMode.View` or `AnnotationMode.Print`. </exception>

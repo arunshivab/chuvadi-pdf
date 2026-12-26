@@ -32,6 +32,10 @@ namespace Chuvadi.Pdf.IO;
 /// </summary>
 public static class PdfRepairer
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static RepairReport Repair(Stream input, Stream output) => Repair(input, output, false);
+
     private static readonly byte[] HeaderMarker = Encoding.ASCII.GetBytes("%PDF-");
     private static readonly byte[] TrailerMarker = Encoding.ASCII.GetBytes("trailer");
     private static readonly byte[] StreamMarker = Encoding.ASCII.GetBytes("stream");
@@ -43,26 +47,39 @@ public static class PdfRepairer
     /// </summary>
     /// <param name="input">The damaged PDF. Read in full.</param>
     /// <param name="output">Destination for the repaired PDF.</param>
+    /// <param name="allowSignatureInvalidation">
+    /// When <see langword="false"/> (the default) and the recovered document carries a
+    /// digital signature, repair writes <b>no output</b> and returns a report with
+    /// <see cref="RepairReport.SignatureRefused"/> set and an explanatory warning,
+    /// because repair rewrites and renumbers the whole file, which would invalidate
+    /// the signature. Pass <see langword="true"/> to repair it anyway, producing a
+    /// file whose signature no longer verifies (the signature dictionary is still
+    /// written, over a byte range the rewrite has changed); the report then carries
+    /// a warning that the signature was invalidated. Repair keeps its
+    /// "report, never throw" contract either way
+    /// (3.37.0, D-632, F-2).
+    /// </param>
     /// <returns>A report describing what was recovered and rebuilt.</returns>
-    public static RepairReport Repair(Stream input, Stream output)
+    public static RepairReport Repair(Stream input, Stream output, bool allowSignatureInvalidation = false)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(output);
-        return Repair(input, output, forOpening: false);
+        return Repair(input, output, forOpening: false, allowSignatureInvalidation);
     }
 
     /// <summary>
-    /// The repair behind <see cref="Repair(Stream, Stream)"/>. With
+    /// The repair behind <see cref="Repair(Stream, Stream, bool)"/>. With
     /// <paramref name="forOpening"/> (3.32.1, D-280: the in-memory repair of
     /// <c>PdfOpenOptions.RepairIfDamaged</c>) the rebuilt trailer keeps the
     /// file's <c>/Encrypt</c> and <c>/ID</c>, so an encrypted file can still be
     /// decrypted, and no <c>/Info</c> or XMP metadata is added, so the document
     /// opened shows the file's own metadata.
     /// </summary>
-    internal static RepairReport Repair(Stream input, Stream output, bool forOpening)
+    internal static RepairReport Repair(Stream input, Stream output, bool forOpening, bool allowSignatureInvalidation = false)
     {
         byte[] bytes = ReadAllBytes(input);
         List<string> warnings = new List<string>();
+        bool signatureRefused = false;
 
         int headerOffset = IndexOf(bytes, HeaderMarker, 0);
         bool headerRelocated = headerOffset > 0;
@@ -269,9 +286,40 @@ public static class PdfRepairer
 
         List<PdfIndirectObject> finalObjects = new List<PdfIndirectObject>(objects.Values);
 
+        // D-632 (F-2): repair rewrites and renumbers the whole file, which breaks
+        // the byte range a signature covers. An explicit repair-to-output of a
+        // signed document (never the in-memory repair that merely re-opens a
+        // damaged file) refuses by default — writing no output and reporting it —
+        // and rewrites only when the caller opts in, mirroring every other write
+        // path. Repair keeps its "report, never throw" contract, so the refusal is
+        // surfaced through the report (SignatureRefused + a warning), not an
+        // exception; the caller's SignedDocumentModificationException on the
+        // PdfDocument paths has no counterpart here because repair owns no document.
+        if (!forOpening && finalObjects.Count > 0 && PdfWriter.ContainsSignature(finalObjects, trailer))
+        {
+            if (!allowSignatureInvalidation)
+            {
+                signatureRefused = true;
+                warnings.Add(
+                    "The recovered document carries a digital signature; repair rewrites and renumbers the "
+                    + "file, which would invalidate it, so no output was written. Pass "
+                    + "allowSignatureInvalidation: true to repair it anyway, producing a file whose signature no longer verifies.");
+            }
+            else
+            {
+                warnings.Add(
+                    "The recovered document carried a digital signature; repair rewrote and renumbered the "
+                    + "file and invalidated it.");
+            }
+        }
+
         long outStart = output.Position;
         bool wrote = false;
-        if (finalObjects.Count > 0)
+        if (signatureRefused)
+        {
+            // Refused: leave the output untouched (zero bytes written).
+        }
+        else if (finalObjects.Count > 0)
         {
             PdfWriter.Write(output, finalObjects, trailer, null, forOpening ? SynthesizedMetadata.None : SynthesizedMetadata.All);
             wrote = true;
@@ -292,6 +340,7 @@ public static class PdfRepairer
             CatalogFound = rootNumber >= 0,
             HeaderRelocated = headerRelocated,
             TruncationDetected = truncated,
+            SignatureRefused = signatureRefused,
             OriginalByteCount = bytes.Length,
             OutputByteCount = wrote ? output.Position - outStart : 0,
             Warnings = warnings,

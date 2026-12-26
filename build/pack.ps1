@@ -77,12 +77,38 @@ if ($BaselineVersion -ne "") {
     if ($BaselineVersion -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
         throw "Baseline version '$BaselineVersion' is not a valid SemVer."
     }
+
+    # D-743 (F-2): ChuvadiBrandNewPackage is an internal per-project property set
+    # only by the two-name condition in Directory.Build.props. If it leaks in as an
+    # ambient environment variable it would (absent the props default) switch off
+    # baseline comparison for EVERY package and hide real API breaks. The props now
+    # default it to false so an env var cannot win, but refuse here too so a
+    # baseline pack never runs with it set either way.
+    if (-not [string]::IsNullOrEmpty($env:ChuvadiBrandNewPackage)) {
+        throw "ChuvadiBrandNewPackage is set in the environment ('$($env:ChuvadiBrandNewPackage)'). It is an internal per-project property (Directory.Build.props), not a global switch; setting it globally would disable baseline validation for packages that have a baseline. Clear it and re-run."
+    }
+
     $BaselineDir = (Resolve-Path $BaselineDir).Path
 
+    # Packages introduced in this release have no previous-release baseline.
+    # They opt out of baseline comparison via the two-name condition in
+    # Directory.Build.props (ChuvadiBrandNewPackage=true); keep the same list here
+    # so the check below does not demand a baseline file for them (D-535). Keep
+    # this in step with the Directory.Build.props list.
+    $brandNewPackages = @(
+        'Chuvadi.Pdf.Codecs.Jpeg2000'
+    )
+
     # Every packable src/ project needs its baseline package; a missing one
-    # would otherwise skip that package's comparison without a word.
+    # would otherwise skip that package's comparison without a word. Brand-new
+    # packages are exempt (there is no previous release to compare against), and
+    # so are projects held out of the release (IsPackable=false, e.g.
+    # Chuvadi.Pdf.Fonts.Cjk per A1/D-815) — they are not packed, so there is
+    # nothing to validate against a baseline.
     $missing = @()
     foreach ($proj in Get-ChildItem (Join-Path $root "src") -Recurse -Filter *.csproj) {
+        if ($brandNewPackages -contains $proj.BaseName) { continue }
+        if ((Get-Content -Raw $proj.FullName) -match '<IsPackable>\s*false\s*</IsPackable>') { continue }
         $baseline = Join-Path $BaselineDir "$($proj.BaseName).$BaselineVersion.nupkg"
         if (-not (Test-Path $baseline)) { $missing += $baseline }
     }
@@ -132,14 +158,26 @@ Write-Host ""
 & (Join-Path $PSScriptRoot "fetch-fonts.ps1")
 
 # Clean build artifacts so nothing stale leaks into the packages.
-Write-Host "Cleaning bin/obj..." -ForegroundColor Gray
-Get-ChildItem -Recurse -Directory -Include bin, obj | Remove-Item -Recurse -Force
+# No-delete rule (D-830/D-840): this script never deletes; it moves bin/obj and any
+# previous output folder aside into a _to_delete folder and prints the path, so
+# they can be cleared by hand. dotnet pack recompiles regardless. The _to_delete
+# folder is placed OUTSIDE the clone (in the scaffold parent, where section P
+# already moves things) so it is never an untracked file inside the repo that would
+# make `git status` dirty and refuse a second pack.
+$trash = Join-Path (Split-Path $root -Parent) ("_to_delete\pack-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+New-Item -ItemType Directory -Force -Path $trash | Out-Null
 
-# Clean the output directory.
+Write-Host "Moving bin/obj aside into $trash ..." -ForegroundColor Gray
+Get-ChildItem -Recurse -Directory -Include bin, obj | ForEach-Object {
+    Move-Item -LiteralPath $_.FullName -Destination (Join-Path $trash ([IO.Path]::GetRandomFileName()))
+}
+
+# Move any previous output directory aside (not delete it).
 if (Test-Path $OutputDir) {
-    Remove-Item -Recurse -Force $OutputDir
+    Move-Item -LiteralPath $OutputDir -Destination (Join-Path $trash ("nupkg-" + [IO.Path]::GetRandomFileName()))
 }
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+Write-Host "Moved aside into $trash - delete it yourself when ready." -ForegroundColor Gray
 
 Write-Host "Building (Release)..." -ForegroundColor Gray
 dotnet build Chuvadi.slnx -c Release
@@ -157,7 +195,7 @@ if ($LASTEXITCODE -ne 0) { throw "Pack failed." }
 
 # Consumers restore the font packages from the same feed as the Chuvadi
 # packages, so the verified files are copied next to them (D-147, D-311).
-Copy-Item -Path (Join-Path $root ".fonts-feed\Chuvadi.Fonts.1.1.0.nupkg") -Destination $OutputDir -Force
+Copy-Item -Path (Join-Path $root ".fonts-feed\Chuvadi.Fonts.1.2.0.nupkg") -Destination $OutputDir -Force
 Copy-Item -Path (Join-Path $root ".fonts-feed\Chuvadi.Fonts.Liberation.1.0.0.nupkg") -Destination $OutputDir -Force
 
 }

@@ -138,6 +138,14 @@ bool IsExpressible
 
 False for a shading the structured list cannot express as stops (function-based type 1, meshes 4 to 7, 3.31): only `ShadingType`, `Shading` and `ShadingToPage` are set, and SVG and WPF skip the op.
 
+### `MeshTriangles`
+
+```csharp
+IReadOnlyList<MeshTriangle>? MeshTriangles
+```
+
+For a mesh shading (types 4 to 7), the shading tessellated into page-space triangles, each with its flat (vertex-averaged) colour (3.37.0, SH-A). SVG draws these as filled polygons; null for the gradient ops (types 2/3) and when the mesh could not be decoded.
+
 ## Methods
 
 ### `GetShadingData`

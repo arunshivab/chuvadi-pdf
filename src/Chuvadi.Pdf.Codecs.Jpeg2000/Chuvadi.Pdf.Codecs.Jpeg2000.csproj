@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>Chuvadi.Pdf.Codecs.Jpeg2000</AssemblyName>
+    <RootNamespace>Chuvadi.Pdf.Codecs.Jpeg2000</RootNamespace>
+    <Description>
+      Clean-room, zero-dependency JPEG 2000 (ISO/IEC 15444-1, ITU-T T.800)
+      Part 1 decoder for the Chuvadi PDF library, used for /Filter /JPXDecode
+      images. This checkpoint wires the end-to-end Jpeg2000Decoder.Decode entry
+      (codestream parse, Tier-2 packet walk, Tier-1 code-block decode, subband
+      assembly, multi-level inverse 5/3 DWT, component transform and level shift)
+      and validates it against the ITU-T T.803 conformance codestreams. The
+      single-tile path for both the reversible (5/3, lossless) and irreversible
+      (9/7, lossy with scalar dequantisation) transforms — greyscale, RGB with the
+      reversible or irreversible component transform, and multiple quality layers
+      (LRCP/RLCP), with SOP/EPH markers and termination-on-each-pass code-blocks,
+      and degenerate image sizes — decodes to the T.803 references; tiling, the
+      other code-block style modes, custom precincts and the position
+      progressions build out next.
+    </Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Chuvadi.Pdf.Codecs.Jpeg2000.Tests" />
+  </ItemGroup>
+
+</Project>

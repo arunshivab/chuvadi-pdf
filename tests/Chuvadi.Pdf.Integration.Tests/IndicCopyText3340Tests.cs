@@ -10,7 +10,7 @@ using System.IO;
 using System.Text;
 using Chuvadi.Pdf.Documents;
 using Chuvadi.Pdf.Operations;
-using Chuvadi.Pdf.Primitives;
+using Chuvadi.Pdf.TestSupport;
 using Chuvadi.Pdf.Text;
 using FluentAssertions;
 using Xunit;
@@ -25,10 +25,16 @@ public sealed class IndicCopyText3340Tests
     public void InOrderClusters_UseToUnicode_NotActualText()
     {
         const string Value = "அருண் சிவா";
-        string flat = FlattenedStreams(Value, out string text);
+        PdfFileOracle flat = FlattenedOracle(Value, out string text);
 
         text.Should().Be(Value);
-        flat.Should().NotContain("/ActualText", "சி and வா are drawn in text order, one glyph per code point");
+        // D-508 §A: search the WHOLE file (oracle: xref + raw scan + decoded
+        // streams), not the lazily-loaded object set — a negative check over
+        // the lazy set passes trivially when the appearance stream was never
+        // loaded. The reordered-cluster test below is the positive control, so
+        // neither assertion can hold vacuously.
+        flat.Contains("/ActualText").Should().BeFalse(
+            "சி and வா are drawn in text order, one glyph per code point");
     }
 
     [Fact]
@@ -37,32 +43,24 @@ public sealed class IndicCopyText3340Tests
         // கொ draws the vowel sign ெ before க, so its text cannot come from the
         // glyphs in order.
         const string Value = "கொ";
-        string flat = FlattenedStreams(Value, out string text);
+        PdfFileOracle flat = FlattenedOracle(Value, out string text);
 
         text.Should().Be(Value);
-        flat.Should().Contain("/ActualText");
+        flat.Contains("/ActualText").Should().BeTrue();
     }
 
-    private static string FlattenedStreams(string value, out string text)
+    private static PdfFileOracle FlattenedOracle(string value, out string text)
     {
         string widget = "<</Type/Annot/Subtype/Widget/FT/Tx/T(name)/V" + Hex(value) + "/Rect[10 100 190 130]/F 4/P PAGE/DA(/Helv 12 Tf 0 g)>>";
         byte[] pdf = TestPdf.OnePage(string.Empty, HelvResources, new[] { widget }, "<</Fields[FIELDS]/NeedAppearances false/DR " + HelvResources + ">>");
         using PdfDocument doc = TestPdf.Open(pdf);
         using MemoryStream output = new MemoryStream();
         AnnotationFlattener.Flatten(output, doc);
+        byte[] flattened = output.ToArray();
 
-        using PdfDocument flat = PdfDocument.Open(new MemoryStream(output.ToArray()));
+        using PdfDocument flat = PdfDocument.Open(new MemoryStream(flattened));
         text = new TextExtractor(flat.Objects).ExtractText(flat.Pages[0]).Trim();
-        StringBuilder sb = new StringBuilder();
-        foreach (Chuvadi.Pdf.Objects.PdfIndirectObject obj in flat.Objects.Objects)
-        {
-            if (flat.Objects.Resolve(obj.Value) is PdfStream stream && !stream.Dictionary.ContainsKey(PdfName.Intern("Length1")))
-            {
-                sb.Append(Encoding.Latin1.GetString(Decoded(stream)));
-            }
-        }
-
-        return sb.ToString();
+        return PdfFileOracle.Read(flattened);
     }
 
     private static string Hex(string text)
@@ -74,18 +72,5 @@ public sealed class IndicCopyText3340Tests
         }
 
         return sb.Append('>').ToString();
-    }
-
-    private static byte[] Decoded(PdfStream stream)
-    {
-        if (!stream.Dictionary.ContainsKey(PdfName.Intern("Filter")))
-        {
-            return stream.RawBytes;
-        }
-
-        using System.IO.Compression.ZLibStream z = new System.IO.Compression.ZLibStream(new MemoryStream(stream.RawBytes), System.IO.Compression.CompressionMode.Decompress);
-        using MemoryStream output = new MemoryStream();
-        z.CopyTo(output);
-        return output.ToArray();
     }
 }

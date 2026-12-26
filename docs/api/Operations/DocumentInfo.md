@@ -15,7 +15,17 @@ public static class DocumentInfo
 __static__
 
 ```csharp
-static void Apply(Stream output, PdfDocument document, string? title = null, string? author = null, string? subject = null, string? keywords = null)
+static void Apply(Stream output, PdfDocument document, string? title, string? author, string? subject, string? keywords) => Apply(output, document, title, author, subject, keywords, null, false)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `Apply`
+
+__static__
+
+```csharp
+static void Apply(Stream output, PdfDocument document, string? title = null, string? author = null, string? subject = null, string? keywords = null, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false)
 ```
 
 Writes `document` to `output` with the given information-dictionary entries applied. Any parameter left null is preserved from the source document; a non-null value (including the empty string) replaces it.
@@ -27,7 +37,9 @@ Writes `document` to `output` with the given information-dictionary entries appl
 - `title` — New /Title, or null to leave unchanged.
 - `author` — New /Author, or null to leave unchanged.
 - `subject` — New /Subject, or null to leave unchanged.
-- `keywords` — New /Keywords, or null to leave unchanged. <exception cref="ArgumentNullException"> Thrown when `output` or `document` is null. </exception>
+- `keywords` — New /Keywords, or null to leave unchanged.
+- `preserveEncryption` — A lock captured from an encrypted source (`PdfDocument.CaptureEncryptionLock`) to keep its encryption on the output (3.37.0, D-421); null writes the output unencrypted, as before. <exception cref="ArgumentNullException"> Thrown when `output` or `document` is null. </exception>
+- `allowSignatureInvalidation` — When `false` (the default) and the source carries a digital signature, the write is refused with a `SignedDocumentModificationException`, because rewriting the file invalidates the signature; pass `true` to rewrite anyway, reporting the voided signature through `OnWarning` (3.37.0, D-530).
 
 ---
 

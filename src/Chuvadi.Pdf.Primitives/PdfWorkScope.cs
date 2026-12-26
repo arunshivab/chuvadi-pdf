@@ -37,17 +37,23 @@ namespace Chuvadi.Pdf.Primitives;
 /// </remarks>
 public sealed class PdfWorkScope : IDisposable
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static PdfWorkScope Enter(PdfLimits? limits, CancellationToken cancellationToken) => Enter(limits, cancellationToken, null);
+
     private static readonly AsyncLocal<PdfWorkScope?> CurrentScope = new AsyncLocal<PdfWorkScope?>();
 
     private readonly PdfWorkScope? _parent;
+    private readonly Action<PdfWarning>? _onWarning;
     private long _memoryBytes;
     private long _operators;
     private bool _disposed;
 
-    private PdfWorkScope(PdfLimits limits, CancellationToken cancellationToken, PdfWorkScope? parent)
+    private PdfWorkScope(PdfLimits limits, CancellationToken cancellationToken, Action<PdfWarning>? onWarning, PdfWorkScope? parent)
     {
         Limits = limits;
         CancellationToken = cancellationToken;
+        _onWarning = onWarning;
         _parent = parent;
     }
 
@@ -78,15 +84,43 @@ public sealed class PdfWorkScope : IDisposable
     /// <see cref="PdfLimits.Unlimited"/> to turn them off.
     /// </param>
     /// <param name="cancellationToken">The token to honour.</param>
+    /// <param name="onWarning">
+    /// A receiver for <see cref="PdfWarning"/>s raised by ambient work (stream and
+    /// image decoding) inside this scope, or null for none. It makes a document's
+    /// <c>PdfOpenOptions.OnWarning</c> reachable from leaf decoders (such as the JBIG2
+    /// filter) that have no document reference; <see cref="ReportWarning"/> delivers to
+    /// the nearest enclosing scope that has one (3.37.0).
+    /// </param>
     /// <returns>The new scope.</returns>
-    public static PdfWorkScope Enter(PdfLimits? limits, CancellationToken cancellationToken = default)
+    public static PdfWorkScope Enter(PdfLimits? limits, CancellationToken cancellationToken = default, Action<PdfWarning>? onWarning = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         PdfWorkScope? parent = Live(CurrentScope.Value);
         PdfLimits effective = limits ?? (parent is null ? PdfLimits.Default : PdfLimits.Unlimited);
-        PdfWorkScope scope = new PdfWorkScope(effective, cancellationToken, parent);
+        PdfWorkScope scope = new PdfWorkScope(effective, cancellationToken, onWarning, parent);
         CurrentScope.Value = scope;
         return scope;
+    }
+
+    /// <summary>
+    /// Delivers <paramref name="warning"/> to the <c>onWarning</c> receiver of the
+    /// nearest enclosing scope that has one, and does nothing when no open scope has a
+    /// receiver. Leaf decoders that recover from a malformed stream call this to surface
+    /// the recovery through the document's <c>PdfOpenOptions.OnWarning</c> without a
+    /// reference to the document (3.37.0).
+    /// </summary>
+    /// <param name="warning">The warning to deliver.</param>
+    public static void ReportWarning(PdfWarning warning)
+    {
+        ArgumentNullException.ThrowIfNull(warning);
+        for (PdfWorkScope? s = Live(CurrentScope.Value); s is not null; s = Live(s._parent))
+        {
+            if (s._onWarning is Action<PdfWarning> receiver)
+            {
+                receiver(warning);
+                return;
+            }
+        }
     }
 
     /// <summary>
@@ -137,6 +171,30 @@ public sealed class PdfWorkScope : IDisposable
                 throw new PdfLimitExceededException(nameof(PdfLimits.MaxGraphicsStateDepth), max, depth);
             }
         }
+    }
+
+    /// <summary>
+    /// Like <see cref="CheckGraphicsStateDepth"/> for cancellation, but reports
+    /// whether <paramref name="depth"/> exceeds
+    /// <see cref="PdfLimits.MaxGraphicsStateDepth"/> instead of throwing — for the
+    /// render paths that warn and keep drawing rather than fail (3.37.0,
+    /// D-421 / D-436 B). Cancellation is still honoured.
+    /// </summary>
+    /// <param name="depth">The number of <c>q</c>s not yet balanced by a <c>Q</c>.</param>
+    /// <returns><see langword="true"/> when the depth is over an active limit.</returns>
+    public static bool IsGraphicsStateDepthExceeded(int depth)
+    {
+        bool exceeded = false;
+        for (PdfWorkScope? s = Live(CurrentScope.Value); s is not null; s = Live(s._parent))
+        {
+            s.CancellationToken.ThrowIfCancellationRequested();
+            if (s.Limits.MaxGraphicsStateDepth is int max && depth > max)
+            {
+                exceeded = true;
+            }
+        }
+
+        return exceeded;
     }
 
     /// <summary>

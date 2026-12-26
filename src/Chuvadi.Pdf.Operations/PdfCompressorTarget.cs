@@ -113,7 +113,7 @@ public static partial class PdfCompressor
                 TargetMet = smallest.Length <= targetBytes,
                 SkipReason = CompressionSkipReason.None,
             };
-        });
+        }, checkSignatures: false);
     }
 
     // Rasterizes every page to a JPEG image and writes an image-only PDF,
@@ -222,6 +222,7 @@ public static partial class PdfCompressor
             {
                 Dpi = dpi,
                 ApplyPageRotation = true,
+                CmykOutputIntent = Chuvadi.Pdf.Content.OutputIntentCmyk.Resolve(document.CmykOutputIntentProfile, document.Objects),
             });
 
         PdfDocumentBuilder builder = PdfDocumentBuilder.Create();
@@ -423,6 +424,21 @@ public static partial class PdfCompressor
     private static CompressToTargetResult WriteOriginal(
         PdfDocument document, Stream output, long targetBytes, CompressionSkipReason skip)
     {
+        // D-530: a signed document is skipped without writing anything, exactly as
+        // PdfCompressor.Compress does — re-serializing it here would renumber the
+        // file and silently invalidate the signature. (An encrypted skip still
+        // writes the original, which is the pre-existing behaviour.)
+        if (skip == CompressionSkipReason.Signed)
+        {
+            return new CompressToTargetResult
+            {
+                FinalSize = 0,
+                QualityUsed = 0,
+                TargetMet = false,
+                SkipReason = skip,
+            };
+        }
+
         using MemoryStream buffer = new MemoryStream();
         document.Save(buffer);
         byte[] original = buffer.ToArray();

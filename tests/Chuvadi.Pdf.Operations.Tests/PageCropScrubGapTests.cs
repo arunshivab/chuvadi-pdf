@@ -14,6 +14,7 @@ using Chuvadi.Pdf.Documents;
 using Chuvadi.Pdf.Filters;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.Primitives;
+using Chuvadi.Pdf.TestSupport;
 using FluentAssertions;
 using Xunit;
 
@@ -30,6 +31,13 @@ public sealed class PageCropScrubGapTests
     {
         // PdfWriter serializes strings as hex, so leak checks cover both forms.
         byte[] pdf = BuildAnnotatedPdf();
+        // D-516 N-6 positive control: the decode-aware oracle must see both
+        // secrets in the unscrubbed input, so the BeFalse checks below cannot
+        // pass vacuously (a blind oracle fails here).
+        PdfFileOracle before = PdfFileOracle.Read(pdf);
+        before.Contains("OFFBOXSECRET").Should().BeTrue("positive control: the oracle sees the off-box content before scrub");
+        before.Contains("APPAYLOAD").Should().BeTrue("positive control: the oracle sees the appearance payload before scrub");
+
         string whole = CropToString(pdf, PageCropMode.Scrub);
 
         whole.Should().NotContain("OFFBOXSECRET",
@@ -40,6 +48,12 @@ public sealed class PageCropScrubGapTests
             "the dropped annotation's appearance stream must be omitted too");
         whole.Should().Contain(Hex("INBOXNOTE"),
             "an annotation inside the crop box is preserved");
+        // D-508 §C: decode-aware whole-file check, so the removal stays proven
+        // even if the output is ever compressed (scrub output is uncompressed
+        // today, so this agrees with the raw-byte checks above).
+        PdfFileOracle oracle = PdfFileOracle.Read(Encoding.Latin1.GetBytes(whole));
+        oracle.Contains("OFFBOXSECRET").Should().BeFalse("the off-box annotation's content must be gone from the decoded file");
+        oracle.Contains("APPAYLOAD").Should().BeFalse("its appearance stream must be gone from the decoded file");
     }
 
     [Fact]

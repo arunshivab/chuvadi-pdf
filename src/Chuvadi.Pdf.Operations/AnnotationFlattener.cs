@@ -11,6 +11,7 @@ using System.IO;
 using System.Text;
 using Chuvadi.Pdf.Annotations;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.IO;
 using Chuvadi.Pdf.Objects;
@@ -35,6 +36,10 @@ namespace Chuvadi.Pdf.Operations;
 /// </remarks>
 public static class AnnotationFlattener
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Flatten(Stream output, PdfDocument document, AnnotationFlattenOptions options) => Flatten(output, document, options, null, false);
+
     /// <summary>Flattens the document with <see cref="AnnotationFlattenOptions.Default"/> and writes the result.</summary>
     public static void Flatten(Stream output, PdfDocument document) => Flatten(output, document, AnnotationFlattenOptions.Default);
 
@@ -42,7 +47,8 @@ public static class AnnotationFlattener
     /// <exception cref="ArgumentException">
     /// <see cref="AnnotationFlattenOptions.Mode"/> is not null, <see cref="AnnotationMode.View"/> or <see cref="AnnotationMode.Print"/>.
     /// </exception>
-    public static void Flatten(Stream output, PdfDocument document, AnnotationFlattenOptions options)
+    public static void Flatten(Stream output, PdfDocument document, AnnotationFlattenOptions options, SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "flattened", () =>
         {
@@ -56,8 +62,8 @@ public static class AnnotationFlattener
                     nameof(options));
             }
 
-            new Worker(document, options).Write(output);
-        });
+            new Worker(document, options).Write(output, preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // ── Implementation ────────────────────────────────────────────────────
@@ -191,7 +197,7 @@ public static class AnnotationFlattener
         }
 
 
-        internal void Write(Stream output)
+        internal void Write(Stream output, SourceEncryptionLock? preserveEncryption)
         {
             Dictionary<int, PdfObjectId> pageIds = PageTree.BuildIndexToIdMap(_document);
             PdfObjectId catalogId = FindCatalogId();
@@ -240,103 +246,14 @@ public static class AnnotationFlattener
             // annotations whose /Annots references were removed during flattening).
             // Without this, the dead annotation dictionaries and their appearance
             // streams would be carried into the output even though nothing in the
-            // page graph references them. Walk reachability from the catalog and
-            // trailer Info, then keep only objects reached.
-            List<PdfIndirectObject> reachable = KeepReachable(all, catalogId);
-            PdfWriter.Write(output, reachable, BuildTrailer(catalogId));
+            // page graph references them. The shared writer GC walks reachability
+            // from the trailer (/Root and /Info), so only objects the final file
+            // actually references survive (D-508 F-1: one GC for redaction and
+            // flattening alike).
+            PdfDictionary trailer = BuildTrailer(catalogId);
+            List<PdfIndirectObject> reachable = PdfWriter.KeepReachableFromTrailer(all, trailer);
+            PdfWriter.Write(output, reachable, trailer, null, preserveEncryption: preserveEncryption);
         }
-
-        // Builds the set of objects reachable from the catalog (and trailer Info)
-        // and returns only those, preserving input order. Objects in the input
-        // list are indexed by object number so references resolve against the
-        // post-flatten graph (modified pages and catalog included).
-        private List<PdfIndirectObject> KeepReachable(List<PdfIndirectObject> all, PdfObjectId catalogId)
-        {
-            Dictionary<int, PdfIndirectObject> byNumber = new Dictionary<int, PdfIndirectObject>(all.Count);
-            foreach (PdfIndirectObject obj in all)
-            {
-                byNumber[obj.Id.ObjectNumber] = obj;
-            }
-
-            HashSet<int> visited = new HashSet<int>();
-
-            // The catalog is reached directly (by value), not through a reference,
-            // so mark its own object number before walking its contents — otherwise
-            // the catalog itself would be filtered out as unreachable.
-            visited.Add(catalogId.ObjectNumber);
-
-            if (byNumber.TryGetValue(catalogId.ObjectNumber, out PdfIndirectObject? catalogObj))
-            {
-                VisitReachable(catalogObj.Value, byNumber, visited);
-            }
-            if (_document.Trailer.TryGetValue(PdfName.Info, out PdfPrimitive? infoPrim))
-            {
-                VisitReachable(infoPrim, byNumber, visited);
-            }
-
-            List<PdfIndirectObject> result = new List<PdfIndirectObject>(visited.Count);
-            foreach (PdfIndirectObject obj in all)
-            {
-                if (visited.Contains(obj.Id.ObjectNumber))
-                {
-                    result.Add(obj);
-                }
-            }
-
-            return result;
-        }
-
-        // Iterative (3.35.0, OPS-08).
-        private static void VisitReachable(
-            PdfPrimitive? primitive,
-            Dictionary<int, PdfIndirectObject> byNumber,
-            HashSet<int> visited)
-        {
-            if (primitive is null)
-            {
-                return;
-            }
-
-            Stack<PdfPrimitive> pending = new Stack<PdfPrimitive>();
-            pending.Push(primitive);
-            while (pending.Count > 0)
-            {
-                switch (pending.Pop())
-                {
-                    case PdfReference reference:
-                        if (visited.Add(reference.ObjectId.ObjectNumber) && byNumber.TryGetValue(reference.ObjectId.ObjectNumber, out PdfIndirectObject? target))
-                        {
-                            pending.Push(target.Value);
-                        }
-
-                        break;
-                    case PdfDictionary dictionary:
-                        foreach (KeyValuePair<PdfName, PdfPrimitive> entry in dictionary)
-                        {
-                            pending.Push(entry.Value);
-                        }
-
-                        break;
-                    case PdfArray array:
-                        for (int i = 0; i < array.Count; i++)
-                        {
-                            pending.Push(array[i]);
-                        }
-
-                        break;
-                    case PdfStream stream:
-                        foreach (KeyValuePair<PdfName, PdfPrimitive> entry in stream.Dictionary)
-                        {
-                            pending.Push(entry.Value);
-                        }
-
-                        break;
-                    default:
-                        break;
-                }
-            }
-        }
-
 
         private bool ShouldRemoveAcroForm()
         {

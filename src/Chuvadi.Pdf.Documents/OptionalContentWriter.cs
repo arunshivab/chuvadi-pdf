@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.IO;
 using Chuvadi.Pdf.Objects;
 using Chuvadi.Pdf.Primitives;
@@ -22,6 +23,10 @@ namespace Chuvadi.Pdf.Documents;
 /// </remarks>
 public static class OptionalContentWriter
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void SetVisibility(Stream output, PdfDocument document, IReadOnlyDictionary<string, bool> visibilityByName) => SetVisibility(output, document, visibilityByName, null, false);
+
     /// <summary>
     /// Writes a copy of <paramref name="document"/> to <paramref name="output"/>
     /// with the named layers shown or hidden in the default configuration.
@@ -33,14 +38,22 @@ public static class OptionalContentWriter
     /// it. Names not present in the document are ignored; layers not listed keep
     /// their current visibility.
     /// </param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// </param>
     /// <exception cref="ArgumentNullException">When any argument is null.</exception>
     /// <exception cref="InvalidOperationException">
     /// When the document declares no optional content (/OCProperties).
     /// </exception>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
     public static void SetVisibility(
         Stream output,
         PdfDocument document,
-        IReadOnlyDictionary<string, bool> visibilityByName)
+        IReadOnlyDictionary<string, bool> visibilityByName,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "updated", () =>
         {
@@ -145,8 +158,8 @@ public static class OptionalContentWriter
                 }
             }
 
-            WriteWithReplacements(output, store, catalogId, updated);
-        });
+            WriteWithReplacements(output, store, catalogId, updated, preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────
@@ -174,7 +187,8 @@ public static class OptionalContentWriter
         Stream output,
         PdfObjectStore store,
         PdfObjectId catalogId,
-        List<PdfIndirectObject> updated)
+        List<PdfIndirectObject> updated,
+        SourceEncryptionLock? preserveEncryption)
     {
         HashSet<int> rewritten = new HashSet<int>();
         foreach (PdfIndirectObject obj in updated)
@@ -194,7 +208,7 @@ public static class OptionalContentWriter
         PdfDictionary trailer = new PdfDictionary();
         trailer.Set(PdfName.Root, new PdfReference(catalogId));
 
-        PdfWriter.Write(output, allObjects, trailer);
+        PdfWriter.Write(output, allObjects, trailer, null, preserveEncryption: preserveEncryption);
     }
 
     private static (PdfDictionary Catalog, PdfObjectId Id) FindCatalog(PdfObjectStore store)

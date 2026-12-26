@@ -58,6 +58,30 @@ int ScriptsRemoved
 
 Gets the number of JavaScript actions whose script matched a document-wide pattern (or could not be read) and was removed (3.35.0). The action itself is kept with an empty script; document JavaScript that does not match is kept as it was.
 
+### `SharedFormsRedactedAcrossPages`
+
+```csharp
+IReadOnlyList<string> SharedFormsRedactedAcrossPages
+```
+
+Gets one message per form XObject that is drawn on more than one page and had content removed when it was redacted (3.37.0, RED-07). A shared form is rewritten once for all its placements, so redaction that covers it under one placement also removes that content under the others — including placements the rectangles did not cover. Review the listed pages, or place the form's content on separate XObjects, when that is not intended. Empty when no shared form was redacted.
+
+### `PagesNotRedacted`
+
+```csharp
+IReadOnlyList<int> PagesNotRedacted
+```
+
+Gets the zero-based indices of pages the caller asked to redact (by rectangle) that could not be mapped to a page object and so were not redacted (3.37.0, D-526 N-9). A page whose dictionary omits the required `/Type /Page` is now found through the same page-tree walk the renderer uses, so this is normally empty; a page reported here was left unchanged rather than skipped silently, and its content was not redacted.
+
+### `SignaturesInvalidated`
+
+```csharp
+bool SignaturesInvalidated
+```
+
+Gets a value indicating whether the redacted document carried a digital signature (a signed `/ByteRange` or a catalog `/Perms`) that was invalidated by the redaction (3.37.0, D-528). True only when the caller opted in with `RedactionOptions.AllowSignatureInvalidation`; without that opt-in a signed document is refused with `Chuvadi.Pdf.Documents.SignedDocumentModificationException` instead.
+
 ---
 
 _Source: [`src/Chuvadi.Pdf.Redaction/RedactionReport.cs`](../../../src/Chuvadi.Pdf.Redaction/RedactionReport.cs)_

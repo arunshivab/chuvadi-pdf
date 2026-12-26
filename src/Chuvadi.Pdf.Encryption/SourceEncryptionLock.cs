@@ -8,6 +8,7 @@
 //        never readable from this type; only the host assembly (the writer) can
 //        reach it to re-encrypt.
 
+using System;
 using Chuvadi.Pdf.Primitives;
 
 namespace Chuvadi.Pdf.Encryption;
@@ -59,4 +60,82 @@ public sealed class SourceEncryptionLock
     // The source trailer's /ID array, preserved so a viewer re-derives the same
     // file key from a password (the R≤4 key derivation hashes /ID[0]).
     internal PdfArray? Id => _id;
+
+    /// <summary>
+    /// Tests whether this lock protects a document with the same security as
+    /// <paramref name="other"/> (3.37.0, D-421): the same algorithm and key
+    /// length, the same file key, the same <c>/ID</c>, and the same owner/user
+    /// password hashes in the <c>/Encrypt</c> dictionary. Locks captured from two
+    /// copies of the same encrypted file compare equal; locks from differently
+    /// encrypted files do not. Used to detect a mismatched-protection join before
+    /// writing, without ever exposing the file key.
+    /// </summary>
+    /// <param name="other">The lock to compare against.</param>
+    /// <returns>
+    /// <see langword="true"/> when both locks carry the same protection.
+    /// </returns>
+    public bool HasSameProtectionAs(SourceEncryptionLock other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+
+        if (Algorithm != other.Algorithm || KeyBits != other.KeyBits)
+        {
+            return false;
+        }
+
+        if (!_fileKey.AsSpan().SequenceEqual(other._fileKey))
+        {
+            return false;
+        }
+
+        if (!SameIdArray(_id, other._id))
+        {
+            return false;
+        }
+
+        return SamePasswordHash(PdfName.Intern("O"), other)
+            && SamePasswordHash(PdfName.Intern("U"), other);
+    }
+
+    private bool SamePasswordHash(PdfName entry, SourceEncryptionLock other)
+    {
+        PdfString? mine = ReadString(_encryptDictionary, entry);
+        PdfString? theirs = ReadString(other._encryptDictionary, entry);
+        if (mine is null || theirs is null)
+        {
+            return ReferenceEquals(mine, theirs);
+        }
+
+        return mine.Bytes.AsSpan().SequenceEqual(theirs.Bytes);
+    }
+
+    private static PdfString? ReadString(PdfDictionary dictionary, PdfName key)
+    {
+        if (dictionary.TryGetValue(key, out PdfPrimitive? value) && value is PdfString text)
+        {
+            return text;
+        }
+
+        return null;
+    }
+
+    private static bool SameIdArray(PdfArray? left, PdfArray? right)
+    {
+        if (left is null || right is null)
+        {
+            return ReferenceEquals(left, right);
+        }
+
+        if (left.Count == 0 || right.Count == 0)
+        {
+            return left.Count == right.Count;
+        }
+
+        if (left[0] is PdfString leftId && right[0] is PdfString rightId)
+        {
+            return leftId.Bytes.AsSpan().SequenceEqual(rightId.Bytes);
+        }
+
+        return false;
+    }
 }

@@ -18,6 +18,14 @@ Phase 1 supports text extraction only — no glyph rendering or metrics. The map
 
 ## Properties
 
+### `IsComposite`
+
+```csharp
+bool IsComposite
+```
+
+Gets whether this is a composite (Type0) font, whose character codes may span more than one byte. N-1 (D-495): the redactor must never step a composite font's codes byte-by-byte; when their lengths are not known it fails closed instead, so a multi-byte code is never split.
+
 ### `ToUnicodeMap`
 
 ```csharp
@@ -29,10 +37,18 @@ The ToUnicode CMap mapping (source code → Unicode string) for this font, or `n
 ### `IsVertical`
 
 ```csharp
-bool IsVertical => _cmap?.IsVertical ?? false
+bool IsVertical => _cmap?.IsVertical ?? (_widths?.IsVertical ?? false)
 ```
 
 Gets whether the font writes vertically: a Type 0 font whose `/Encoding` is a vertical predefined CMap (`Identity-V`, `UniJIS-UTF16-V` and so on). `TryMeasure` then gives the vertical advance (normally negative). Since 3.35.0.
+
+### `IsVerticalIndeterminate`
+
+```csharp
+bool IsVerticalIndeterminate => _widths?.VerticalIndeterminate ?? false
+```
+
+Gets whether this composite font's writing mode is indeterminate: its embedded CMap's body `/WMode` and stream-dictionary `/WMode` conflict, or one is present but unreadable. Viewers then lay the text out differently, so a redactor must fail closed on any run that touches a redaction box rather than trust one orientation (D-502 N-1a).
 
 ## Methods
 
@@ -94,6 +110,20 @@ Measures a shown string with the font's glyph widths (/Widths for a simple font,
 - `spaceCount` — The number of single-byte code 32s (for word spacing).
 
 **Returns:** `true` when the font's widths are known. <exception cref="ArgumentNullException">`bytes` is null.</exception>
+
+### `StepGlyphs`
+
+```csharp
+IReadOnlyList<GlyphStep> StepGlyphs(byte[] bytes)
+```
+
+Steps a show operand's bytes into glyphs, each with its byte length and advance width (1000-unit glyph space). A composite (Type0) font steps by code — two bytes for Identity-H, or per its predefined CMap — and a simple font one byte per glyph. The redactor uses this to locate and remove whole glyphs without splitting a multi-byte code (3.37.0, D-492 C-1).
+
+**Parameters**
+
+- `bytes` — The raw bytes of a `Tj`/`TJ` string operand.
+
+**Returns:** The glyph steps in order, or an empty list when the widths are unknown. <exception cref="ArgumentNullException">Thrown when `bytes` is null.</exception>
 
 ### `Decode`
 

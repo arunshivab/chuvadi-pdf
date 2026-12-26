@@ -110,11 +110,31 @@ public sealed class PdfCompressorGuardTests
         List<PdfIndirectObject> objects =
             BuildOnePageObjects(out PdfObjectId catalogId, out PdfDictionary catalog);
 
+        // A genuine signature: an AcroForm field whose /V is a signature
+        // dictionary carrying a /ByteRange. (D-530: the compressor now uses the
+        // shared fail-closed detector, which requires a real /ByteRange rather
+        // than merely the AcroForm /SigFlags bit.)
+        PdfObjectId sigId = new PdfObjectId(5, 0);
+        PdfObjectId fieldId = new PdfObjectId(6, 0);
+        PdfObjectId acroId = new PdfObjectId(7, 0);
+
+        PdfDictionary sig = new PdfDictionary();
+        sig.Set(PdfName.Type, PdfName.Intern("Sig"));
+        sig.Set(PdfName.Intern("ByteRange"), new PdfArray([
+            new PdfInteger(0), new PdfInteger(100), new PdfInteger(200), new PdfInteger(50),
+        ]));
+        objects.Add(new PdfIndirectObject(sigId, sig));
+
+        PdfDictionary field = new PdfDictionary();
+        field.Set(PdfName.Intern("FT"), PdfName.Intern("Sig"));
+        field.Set(PdfName.Intern("T"), new PdfString("Signature1"));
+        field.Set(PdfName.Intern("V"), new PdfReference(sigId));
+        objects.Add(new PdfIndirectObject(fieldId, field));
+
         PdfDictionary acroForm = new PdfDictionary();
-        acroForm.Set(PdfName.Intern("Fields"), new PdfArray([]));
+        acroForm.Set(PdfName.Intern("Fields"), new PdfArray([new PdfReference(fieldId)]));
         // SigFlags 3 = SignaturesExist (bit 1) | AppendOnly (bit 2).
         acroForm.Set(PdfName.Intern("SigFlags"), 3);
-        PdfObjectId acroId = new PdfObjectId(5, 0);
         objects.Add(new PdfIndirectObject(acroId, acroForm));
         catalog.Set(PdfName.Intern("AcroForm"), new PdfReference(acroId));
 

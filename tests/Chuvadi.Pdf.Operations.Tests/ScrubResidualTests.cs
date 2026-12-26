@@ -9,6 +9,7 @@ using System.Text;
 using Chuvadi.Pdf.Documents;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.Rendering;
+using Chuvadi.Pdf.TestSupport;
 using Chuvadi.Pdf.Text;
 using FluentAssertions;
 using Xunit;
@@ -30,10 +31,22 @@ public sealed class ScrubResidualTests
             "/Resources<<" + Helv + ">>",
             "BT /F1 12 Tf 20 20 Td (KEEPTEXT) Tj ET BT /F1 12 Tf 300 300 Td (SECRETOFFBOX) Tj ET");
 
+        // D-516 N-6 positive control: the decode-aware oracle must see the
+        // secret in the unscrubbed input, so the BeFalse check below cannot
+        // pass vacuously (a blind oracle fails here).
+        PdfFileOracle.Read(pdf).Contains("SECRETOFFBOX").Should().BeTrue(
+            "positive control: the oracle sees the off-box text before scrub");
+
         string output = ScrubToString(pdf);
 
         output.Should().NotContain("SECRETOFFBOX",
             "the original, unscrubbed content stream must not remain in the file");
+        // D-508 §C: decode-aware whole-file check too, so the removal stays
+        // proven even if scrub output is ever compressed (a raw-byte search
+        // would then miss a secret hidden inside a flate stream). The scrubber
+        // emits uncompressed content today, so both checks agree now.
+        PdfFileOracle.Read(Encoding.Latin1.GetBytes(output)).Contains("SECRETOFFBOX").Should().BeFalse(
+            "the off-box text must be gone from the decoded content, not merely the raw bytes");
         ExtractText(output).Should().Contain("KEEPTEXT");
     }
 

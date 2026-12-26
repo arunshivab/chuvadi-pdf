@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>Chuvadi.Pdf.BinaryCompat.Tests</AssemblyName>
+    <RootNamespace>Chuvadi.Pdf.BinaryCompat.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <!-- Tests: warnings as errors still apply, but XML doc not required -->
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="FluentAssertions" />
+  </ItemGroup>
+
+  <!-- References every assembly that declares a D-535 binary-compatibility
+       overload (P-1) plus the assemblies of their parameter types, so the
+       reflection assertions below can name every type exactly. -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Annotations\Chuvadi.Pdf.Annotations.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Content\Chuvadi.Pdf.Content.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Documents\Chuvadi.Pdf.Documents.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Forms\Chuvadi.Pdf.Forms.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Graphics\Chuvadi.Pdf.Graphics.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.IO\Chuvadi.Pdf.IO.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Images\Chuvadi.Pdf.Images.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Objects\Chuvadi.Pdf.Objects.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Operations\Chuvadi.Pdf.Operations.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.PdfA\Chuvadi.Pdf.PdfA.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Primitives\Chuvadi.Pdf.Primitives.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Rendering.DisplayList\Chuvadi.Pdf.Rendering.DisplayList.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Rendering.Raster\Chuvadi.Pdf.Rendering.Raster.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Watermark\Chuvadi.Pdf.Watermark.csproj" />
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Xfa\Chuvadi.Pdf.Xfa.csproj" />
+  </ItemGroup>
+
+</Project>

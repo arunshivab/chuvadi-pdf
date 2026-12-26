@@ -363,6 +363,12 @@ public enum ImageFormat
     Jpeg = 1,
     /// <summary>PNG-encoded (FlateDecode-based).</summary>
     Png = 2,
+    /// <summary>
+    /// JPEG 2000 (JPXDecode) codestream bytes. N-2 (D-495): these are NOT raw
+    /// samples — a sink must decode them through <c>ImageDecoding</c>, never
+    /// interpret <see cref="ImageOp.PixelData"/> as pixels.
+    /// </summary>
+    Jpx = 3,
 }
 
 /// <summary>Renders a raster image.</summary>
@@ -426,6 +432,16 @@ public sealed class ImageOp : RenderOp
 
     /// <summary>The image's <c>/Decode</c> array (3.31), or null when absent.</summary>
     public double[]? Decode { get; init; }
+
+    /// <summary>
+    /// N-2 (D-495): true only when <see cref="PixelData"/> is genuine 8-bit
+    /// DeviceGray/RGB/CMYK samples with no <c>/Decode</c> — i.e. safe for a sink's
+    /// fast raw-to-image path. False for JPEG 2000, non-device colour spaces
+    /// (ICCBased N=4, Lab, Cal*, Separation, DeviceN), <c>/Decode</c>-bearing or
+    /// sub-8-bit images: those a sink must decode through <c>ImageDecoding</c>,
+    /// never interpret as raw pixels (which rendered colour noise or wrong colour).
+    /// </summary>
+    public bool RawFastPathSafe { get; init; }
 
     /// <summary>
     /// True for a stencil mask (<c>/ImageMask true</c>, §8.9.6.2): the 1-bit
@@ -658,6 +674,14 @@ public sealed class ShadingOp : RenderOp
     /// </summary>
     public bool IsExpressible { get; init; } = true;
 
+    /// <summary>
+    /// For a mesh shading (types 4 to 7), the shading tessellated into
+    /// page-space triangles, each with its flat (vertex-averaged) colour
+    /// (3.37.0, SH-A). SVG draws these as filled polygons; null for the
+    /// gradient ops (types 2/3) and when the mesh could not be decoded.
+    /// </summary>
+    public IReadOnlyList<MeshTriangle>? MeshTriangles { get; init; }
+
     /// <summary>For a mesh shading (types 4 to 7), its decoded stream data (3.31); otherwise null.</summary>
     /// <returns>The data, or null.</returns>
     public byte[]? GetShadingData()
@@ -676,6 +700,64 @@ public sealed class ShadingOp : RenderOp
             return null;
         }
     }
+}
+
+/// <summary>
+/// One triangle of a tessellated mesh shading (types 4 to 7), in page space,
+/// with a single flat colour (the vertex-averaged RGB). Used by the SVG
+/// renderer to draw a mesh as filled polygons (3.37.0, SH-A).
+/// </summary>
+public readonly struct MeshTriangle
+{
+    /// <summary>Initialises a <see cref="MeshTriangle"/>.</summary>
+    /// <param name="ax">First vertex x (page space).</param>
+    /// <param name="ay">First vertex y (page space).</param>
+    /// <param name="bx">Second vertex x (page space).</param>
+    /// <param name="by">Second vertex y (page space).</param>
+    /// <param name="cx">Third vertex x (page space).</param>
+    /// <param name="cy">Third vertex y (page space).</param>
+    /// <param name="r">Flat fill red, 0 to 1.</param>
+    /// <param name="g">Flat fill green, 0 to 1.</param>
+    /// <param name="b">Flat fill blue, 0 to 1.</param>
+    public MeshTriangle(double ax, double ay, double bx, double by, double cx, double cy, double r, double g, double b)
+    {
+        Ax = ax;
+        Ay = ay;
+        Bx = bx;
+        By = by;
+        Cx = cx;
+        Cy = cy;
+        R = r;
+        G = g;
+        B = b;
+    }
+
+    /// <summary>Gets the first vertex x (page space).</summary>
+    public double Ax { get; }
+
+    /// <summary>Gets the first vertex y (page space).</summary>
+    public double Ay { get; }
+
+    /// <summary>Gets the second vertex x (page space).</summary>
+    public double Bx { get; }
+
+    /// <summary>Gets the second vertex y (page space).</summary>
+    public double By { get; }
+
+    /// <summary>Gets the third vertex x (page space).</summary>
+    public double Cx { get; }
+
+    /// <summary>Gets the third vertex y (page space).</summary>
+    public double Cy { get; }
+
+    /// <summary>Gets the flat fill red, 0 to 1.</summary>
+    public double R { get; }
+
+    /// <summary>Gets the flat fill green, 0 to 1.</summary>
+    public double G { get; }
+
+    /// <summary>Gets the flat fill blue, 0 to 1.</summary>
+    public double B { get; }
 }
 
 /// <summary>

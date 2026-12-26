@@ -80,6 +80,14 @@ bool KeepAttachments
 
 Gets or initialises whether, in a pattern redaction, attachments (embedded files) that cannot be checked against the patterns are kept (3.35.0). Default: `false`: an attachment is kept only when every file in it reads as text and neither the text nor its name matches a document-wide pattern; any other attachment is removed, because it can hold the very data being redacted, and is listed in `RedactionReport.AttachmentsRemoved`. Set to `true` to keep the attachments that could not be checked; they are listed in `RedactionReport.AttachmentsNotScanned`. An attachment that matches a pattern is removed either way. With no patterns at all (rectangles only) attachments are always kept and listed in `RedactionReport.AttachmentsNotScanned`, as there is nothing to check them against.
 
+### `AllowSignatureInvalidation`
+
+```csharp
+bool AllowSignatureInvalidation
+```
+
+Gets or initialises whether redacting a document that carries a digital signature (a signed `/ByteRange` or a catalog `/Perms`) is allowed (3.37.0, D-528). Default: `false`, so a signed document is refused with `Chuvadi.Pdf.Documents.SignedDocumentModificationException`, because redaction rewrites the file and invalidates the signature. Set to `true` to redact it anyway (producing a file whose signature may no longer verify — depending on the document, the signature is either dropped or left in place over a byte range the rewrite has changed); the voided signature is then reported through `RedactionReport.SignaturesInvalidated`.
+
 ---
 
 _Source: [`src/Chuvadi.Pdf.Redaction/RedactionOptions.cs`](../../../src/Chuvadi.Pdf.Redaction/RedactionOptions.cs)_

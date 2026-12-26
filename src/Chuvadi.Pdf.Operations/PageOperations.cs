@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Forms;
 using Chuvadi.Pdf.IO;
 using Chuvadi.Pdf.Objects;
@@ -32,6 +33,28 @@ namespace Chuvadi.Pdf.Operations;
 /// </remarks>
 public static class PageOperations
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Assemble(Stream output, IReadOnlyList<PageSelector> pages) => Assemble(output, pages, null, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void DeletePages(Stream output, PdfDocument document, IEnumerable<int> pageIndices) => DeletePages(output, document, pageIndices, null, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void ExtractPages(Stream output, PdfDocument document, int startIndex, int count) => ExtractPages(output, document, startIndex, count, null, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Merge(Stream output, IReadOnlyList<PdfDocument> documents, MergeOptions options) => Merge(output, documents, options, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void ReorderPages(Stream output, PdfDocument document, IReadOnlyList<int> newOrder) => ReorderPages(output, document, newOrder, null, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void RotatePages(Stream output, PdfDocument document, int degrees, IEnumerable<int>? pageIndices) => RotatePages(output, document, degrees, pageIndices, null, false);
+
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static List<MemoryStream> SplitPages(PdfDocument document) => SplitPages(document, null, false);
+
     // ── Merge ─────────────────────────────────────────────────────────────
 
     /// <summary>
@@ -77,7 +100,8 @@ public static class PageOperations
     /// <exception cref="OperationsException">
     /// Thrown when the document list is empty or contains a null document.
     /// </exception>
-    public static void Merge(Stream output, IReadOnlyList<PdfDocument> documents, MergeOptions options)
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
+    public static void Merge(Stream output, IReadOnlyList<PdfDocument> documents, MergeOptions options, bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(documents, "merged", () =>
         {
@@ -117,6 +141,7 @@ public static class PageOperations
 
             builder.FormFields = options.FormFields;
             builder.Encryption = options.Encryption;
+            builder.PreserveEncryption = ResolveJoinLock(documents, options.Encryption, options.PreserveEncryption);
 
             if (options.PreserveOutlines)
             {
@@ -128,15 +153,102 @@ public static class PageOperations
                 }
             }
 
+            CarryMergedStructures(builder, documents, pageOffsets);
+
+            WarnIfStructureTreeDropped(documents);
             builder.Write(output);
-        });
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
+    }
+
+    // 3.37.0 (D-421, §B): decides the lock a join writes its output with, and
+    // refuses a join whose sources carry different protection. A caller-named
+    // lock (the override) wins; fresh encryption suppresses preservation; and
+    // with neither, sources that disagree on encryption throw rather than being
+    // silently decrypted into one file.
+    private static SourceEncryptionLock? ResolveJoinLock(
+        IReadOnlyList<PdfDocument> documents,
+        EncryptionOptions? encryption,
+        SourceEncryptionLock? requestedPreserve)
+    {
+        if (encryption is not null && requestedPreserve is not null)
+        {
+            throw new OperationsException(
+                "A join cannot both apply new encryption and preserve a source lock; set only one.");
+        }
+
+        if (requestedPreserve is not null)
+        {
+            return requestedPreserve;
+        }
+
+        if (encryption is not null)
+        {
+            return null;
+        }
+
+        SourceEncryptionLock? firstLock = null;
+        foreach (PdfDocument document in documents)
+        {
+            if (document is null)
+            {
+                continue;
+            }
+
+            SourceEncryptionLock? sourceLock = document.CaptureEncryptionLock();
+            if (sourceLock is null)
+            {
+                continue;
+            }
+
+            if (firstLock is null)
+            {
+                firstLock = sourceLock;
+                continue;
+            }
+
+            if (!firstLock.HasSameProtectionAs(sourceLock))
+            {
+                throw new EncryptionLockMismatchException();
+            }
+        }
+
+        return null;
+    }
+
+    // 3.37.0 (D-421, IO-04 / 0.10c): a rewrite keeps the high-value structure
+    // (bookmarks, named destinations, form, page labels, language, title) but not
+    // the tag tree (/StructTreeRoot), so warn — through the source's own warning
+    // receiver — when a tagged document is rewritten.
+    private static void WarnIfStructureTreeDropped(PdfDocument document)
+    {
+        if (document is null || document.StructTreeRoot is null)
+        {
+            return;
+        }
+
+        if (document.OnWarning is Action<PdfWarning> receiver)
+        {
+            receiver(new PdfWarning(
+                PdfWarningKind.StructureTreeDropped,
+                null,
+                "StructTreeRoot",
+                "the document's tag tree (PDF/UA structure) is not carried into the rewritten output."));
+        }
+    }
+
+    private static void WarnIfStructureTreeDropped(IEnumerable<PdfDocument> documents)
+    {
+        foreach (PdfDocument document in documents)
+        {
+            WarnIfStructureTreeDropped(document);
+        }
     }
 
     // ── Assemble ──────────────────────────────────────────────────────────
 
     /// <summary>
     /// Assembles a new PDF from an ordered list of source pages, each identified
-    /// by a <see cref="PageSelector"/>. Unlike <see cref="ReorderPages"/> (a
+    /// by a <see cref="PageSelector"/>. Unlike <see cref="ReorderPages(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, System.Collections.Generic.IReadOnlyList{int})"/> (a
     /// single-document permutation), the same page may appear any number of times
     /// and selectors may interleave pages from different source documents, all in
     /// one write. Output page order is exactly the order of
@@ -144,6 +256,14 @@ public static class PageOperations
     /// </summary>
     /// <param name="output">The stream to write the assembled PDF to.</param>
     /// <param name="pages">The ordered source pages; duplicates are allowed.</param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from one of the sources
+    /// (<see cref="Chuvadi.Pdf.Documents.PdfDocument.CaptureEncryptionLock"/>) to
+    /// encrypt the output with that source's protection (3.37.0, D-421). Null (the
+    /// default) writes the output unencrypted; when null and the sources carry
+    /// different encryption, <see cref="EncryptionLockMismatchException"/> is
+    /// thrown rather than silently writing a decrypted join.
+    /// </param>
     /// <exception cref="ArgumentNullException">
     /// Thrown when <paramref name="output"/> or <paramref name="pages"/> is null.
     /// </exception>
@@ -151,7 +271,12 @@ public static class PageOperations
     /// Thrown when the list is empty, a selector has a null document, or a page
     /// index is out of range for its source document.
     /// </exception>
-    public static void Assemble(Stream output, IReadOnlyList<PageSelector> pages)
+    /// <exception cref="EncryptionLockMismatchException">
+    /// Thrown when <paramref name="preserveEncryption"/> is null and the sources
+    /// carry different source encryption.
+    /// </exception>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
+    public static void Assemble(Stream output, IReadOnlyList<PageSelector> pages, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(SourcesOf(pages), "assembled", () =>
         {
@@ -198,8 +323,11 @@ public static class PageOperations
                 builder.AddPage(doc.Pages[selector.PageIndex], doc.Objects, docIndex);
             }
 
+            builder.PreserveEncryption = ResolveJoinLock(
+                new List<PdfDocument>(docIndices.Keys), null, preserveEncryption);
+            WarnIfStructureTreeDropped(docIndices.Keys);
             builder.Write(output);
-        });
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // ── Merged outline construction ───────────────────────────────────────
@@ -288,11 +416,18 @@ public static class PageOperations
     /// Splits a document into individual single-page PDFs.
     /// </summary>
     /// <param name="document">The document to split.</param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from the source
+    /// (<see cref="Chuvadi.Pdf.Documents.PdfDocument.CaptureEncryptionLock"/>) to
+    /// keep its encryption on each single-page output (3.37.0, D-421); null writes
+    /// the pages unencrypted, as before.
+    /// </param>
     /// <returns>
     /// A list of <see cref="MemoryStream"/> objects, one per page,
     /// each containing a valid single-page PDF.
     /// </returns>
-    public static List<MemoryStream> SplitPages(PdfDocument document)
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
+    public static List<MemoryStream> SplitPages(PdfDocument document, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false)
     {
         return PdfWriteGuard.Run(document, "split", () =>
         {
@@ -303,18 +438,21 @@ public static class PageOperations
 
             List<MemoryStream> results = new List<MemoryStream>(document.PageCount);
 
+            WarnIfStructureTreeDropped(document);
+
             for (int i = 0; i < document.PageCount; i++)
             {
                 MemoryStream ms = new MemoryStream();
                 PageBuilder builder = new PageBuilder();
                 builder.RegisterOptionalContent(0, document);
                 builder.AddPage(document.Pages[i], document.Objects);
+                builder.PreserveEncryption = preserveEncryption;
                 builder.Write(ms);
                 results.Add(ms);
             }
 
             return results;
-        });
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     /// <summary>
@@ -324,11 +462,20 @@ public static class PageOperations
     /// <param name="document">The source document.</param>
     /// <param name="startIndex">Zero-based index of the first page to include.</param>
     /// <param name="count">The number of pages to include.</param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from the source
+    /// (<see cref="Chuvadi.Pdf.Documents.PdfDocument.CaptureEncryptionLock"/>) to
+    /// keep its encryption on the output (3.37.0, D-421); null writes the output
+    /// unencrypted, as before.
+    /// </param>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
     public static void ExtractPages(
         Stream output,
         PdfDocument document,
         int startIndex,
-        int count)
+        int count,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "written", () =>
         {
@@ -363,8 +510,10 @@ public static class PageOperations
                 builder.AddPage(document.Pages[i], document.Objects);
             }
 
+            builder.PreserveEncryption = preserveEncryption;
+            WarnIfStructureTreeDropped(document);
             builder.Write(output);
-        });
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // ── Delete ────────────────────────────────────────────────────────────
@@ -375,10 +524,19 @@ public static class PageOperations
     /// <param name="output">The stream to write the result to.</param>
     /// <param name="document">The source document.</param>
     /// <param name="pageIndices">Zero-based indices of pages to remove.</param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from the source
+    /// (<see cref="Chuvadi.Pdf.Documents.PdfDocument.CaptureEncryptionLock"/>) to
+    /// keep its encryption on the output (3.37.0, D-421); null writes the output
+    /// unencrypted, as before.
+    /// </param>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
     public static void DeletePages(
         Stream output,
         PdfDocument document,
-        IEnumerable<int> pageIndices)
+        IEnumerable<int> pageIndices,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "written", () =>
         {
@@ -415,8 +573,10 @@ public static class PageOperations
                     "All pages were deleted. A PDF must contain at least one page.");
             }
 
+            builder.PreserveEncryption = preserveEncryption;
+            WarnIfStructureTreeDropped(document);
             builder.Write(output);
-        });
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // ── Rotate ────────────────────────────────────────────────────────────
@@ -434,11 +594,20 @@ public static class PageOperations
     /// Zero-based indices of pages to rotate.
     /// Pass null or empty to rotate all pages.
     /// </param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from the source
+    /// (<see cref="Chuvadi.Pdf.Documents.PdfDocument.CaptureEncryptionLock"/>) to
+    /// keep its encryption on the output (3.37.0, D-421); null writes the output
+    /// unencrypted, as before.
+    /// </param>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
     public static void RotatePages(
         Stream output,
         PdfDocument document,
         int degrees,
-        IEnumerable<int>? pageIndices = null)
+        IEnumerable<int>? pageIndices = null,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "written", () =>
         {
@@ -481,8 +650,354 @@ public static class PageOperations
                 }
             }
 
+            List<int> identity = new List<int>(document.PageCount);
+            for (int i = 0; i < document.PageCount; i++)
+            {
+                identity.Add(i);
+            }
+
+            PreserveStructures(builder, document, identity);
+            builder.PreserveEncryption = preserveEncryption;
+            WarnIfStructureTreeDropped(document);
             builder.Write(output);
-        });
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
+    }
+
+    // 3.37.0 (D-434, Tier 0 / OPS-03/04): carry the high-value catalog
+    // structures — bookmarks and form fields — into a rebuilt single-document
+    // output (rotate, reorder) instead of dropping them. newToSource maps each
+    // output page position to its source page index, so a bookmark or widget
+    // lands on the same page it did in the source. (Named destinations, page
+    // labels, language and title are a further step; tags are not preserved by
+    // a rebuild and are reported, not carried.)
+    private static void PreserveStructures(PageBuilder builder, PdfDocument document, IReadOnlyList<int> newToSource)
+    {
+        if (MergedAcroForm.Collect(document, 0) is FormSource form)
+        {
+            builder.AddFormSource(form);
+            builder.FormFields = MergeFormFields.RenameOnConflict;
+        }
+
+        CarryLanguageAndInfo(builder, document);
+
+        // Source page index -> output position (-1 when the page was dropped),
+        // shared by every page-referencing structure below.
+        int[] sourceToNew = new int[document.PageCount];
+        for (int i = 0; i < sourceToNew.Length; i++)
+        {
+            sourceToNew[i] = -1;
+        }
+
+        for (int newPos = 0; newPos < newToSource.Count; newPos++)
+        {
+            int source = newToSource[newPos];
+            if (source >= 0 && source < sourceToNew.Length)
+            {
+                sourceToNew[source] = newPos;
+            }
+        }
+
+        CarryNamedDestinations(builder, document, sourceToNew);
+        CarryPageLabels(builder, document, newToSource);
+
+        IReadOnlyList<OutlineItem> items = OutlineReader.GetOutlines(document);
+        if (items.Count > 0)
+        {
+            List<OutlineNode> roots = RemapOutlineItems(items, sourceToNew);
+            if (roots.Count > 0)
+            {
+                builder.SetOutline(roots);
+            }
+        }
+    }
+
+    // 3.37.0 (D-434, 0.10): carries the named destinations through a rebuild,
+    // remapping each one's target page to its new output position. A destination
+    // whose page was dropped is not carried. Links that reference a destination
+    // by name keep working, since the names are unchanged.
+    private static void CarryNamedDestinations(PageBuilder builder, PdfDocument document, int[] sourceToNew)
+    {
+        IReadOnlyDictionary<string, PdfDestination> named = DestinationReader.GetNamedDestinations(document);
+        if (named.Count == 0)
+        {
+            return;
+        }
+
+        List<PageBuilder.KeptDestination> kept = new List<PageBuilder.KeptDestination>();
+        foreach (KeyValuePair<string, PdfDestination> entry in named)
+        {
+            int source = entry.Value.PageIndex;
+            int mapped = source >= 0 && source < sourceToNew.Length ? sourceToNew[source] : -1;
+            if (mapped >= 0)
+            {
+                kept.Add(new PageBuilder.KeptDestination(entry.Key, mapped, entry.Value));
+            }
+        }
+
+        if (kept.Count > 0)
+        {
+            builder.SetNamedDestinations(kept);
+        }
+    }
+
+    // 3.37.0 (D-434, 0.10): a page-label range from /PageLabels /Nums — the
+    // first page it applies to and the label parts (style /S, prefix /P, the
+    // numeric start /St, default 1).
+    private readonly record struct PageLabelRange(int Start, PdfName? Style, PdfString? Prefix, int St);
+
+    // 3.37.0 (0.10): carries /PageLabels through a rebuild. A page label is a
+    // property of the page, so each page keeps its own label: every output
+    // position is emitted as its own /Nums entry carrying the label its source
+    // page had (for a rotate's identity order this reproduces the labels; for a
+    // reorder it moves each label with its page). Dropped pages contribute none.
+    private static void CarryPageLabels(PageBuilder builder, PdfDocument document, IReadOnlyList<int> newToSource)
+    {
+        List<PageLabelRange>? ranges = ReadPageLabels(document);
+        if (ranges is null)
+        {
+            return;
+        }
+
+        PdfArray nums = new PdfArray(System.Array.Empty<PdfPrimitive>());
+        for (int outPos = 0; outPos < newToSource.Count; outPos++)
+        {
+            if (ResolveLabel(ranges, newToSource[outPos], out PdfName? style, out PdfString? prefix, out int number))
+            {
+                nums.Add(new PdfInteger(outPos));
+                nums.Add(BuildLabel(style, prefix, number));
+            }
+        }
+
+        if (nums.Count > 0)
+        {
+            PdfDictionary pageLabels = new PdfDictionary();
+            pageLabels.Set(PdfName.Intern("Nums"), nums);
+            builder.SetPageLabels(pageLabels);
+        }
+    }
+
+    private const int MaxNumberTreeDepth = 64;
+
+    // Flattens the /PageLabels number tree (flat /Nums plus any /Kids, bounded)
+    // into a sorted list of ranges, or null when the document has no page labels.
+    private static List<PageLabelRange>? ReadPageLabels(PdfDocument document)
+    {
+        if (!document.Catalog.TryGetValue(PdfName.Intern("PageLabels"), out PdfPrimitive? labelsPrim)
+            || labelsPrim is null
+            || document.Objects.Resolve(labelsPrim) is not PdfDictionary pageLabels)
+        {
+            return null;
+        }
+
+        List<PageLabelRange> ranges = new List<PageLabelRange>();
+        CollectNumberTree(pageLabels, document.Objects, ranges, 0);
+        if (ranges.Count == 0)
+        {
+            return null;
+        }
+
+        ranges.Sort(static (a, b) => a.Start.CompareTo(b.Start));
+        return ranges;
+    }
+
+    private static void CollectNumberTree(PdfDictionary node, PdfObjectStore store, List<PageLabelRange> into, int depth)
+    {
+        if (depth > MaxNumberTreeDepth)
+        {
+            return;
+        }
+
+        if (node.TryGetValue(PdfName.Intern("Nums"), out PdfPrimitive? numsPrim)
+            && store.Resolve(numsPrim ?? PdfNull.Value) is PdfArray nums)
+        {
+            for (int i = 0; i + 1 < nums.Count; i += 2)
+            {
+                if (store.Resolve(nums[i]) is PdfInteger key && store.Resolve(nums[i + 1]) is PdfDictionary label)
+                {
+                    PdfName? style = ResolveEntry(label, "S", store) as PdfName;
+                    PdfString? prefix = ResolveEntry(label, "P", store) as PdfString;
+                    int st = ResolveEntry(label, "St", store) is PdfInteger start ? start.Value : 1;
+                    into.Add(new PageLabelRange(key.Value, style, prefix, st));
+                }
+            }
+        }
+
+        if (node.TryGetValue(PdfName.Intern("Kids"), out PdfPrimitive? kidsPrim)
+            && store.Resolve(kidsPrim ?? PdfNull.Value) is PdfArray kids)
+        {
+            for (int i = 0; i < kids.Count; i++)
+            {
+                if (store.Resolve(kids[i]) is PdfDictionary kid)
+                {
+                    CollectNumberTree(kid, store, into, depth + 1);
+                }
+            }
+        }
+    }
+
+    private static PdfPrimitive ResolveEntry(PdfDictionary dict, string key, PdfObjectStore store) =>
+        dict.TryGetValue(PdfName.Intern(key), out PdfPrimitive? value) ? store.Resolve(value ?? PdfNull.Value) : PdfNull.Value;
+
+    // The label parts that apply to a source page: the range with the greatest
+    // start not past the page, with the numeric value stepped from its /St.
+    private static bool ResolveLabel(List<PageLabelRange> ranges, int page, out PdfName? style, out PdfString? prefix, out int number)
+    {
+        style = null;
+        prefix = null;
+        number = 0;
+
+        PageLabelRange? applicable = null;
+        foreach (PageLabelRange range in ranges)
+        {
+            if (range.Start <= page)
+            {
+                applicable = range;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        if (applicable is PageLabelRange found)
+        {
+            style = found.Style;
+            prefix = found.Prefix;
+            number = found.St + (page - found.Start);
+            return true;
+        }
+
+        return false;
+    }
+
+    // One /PageLabels /Nums label dictionary. /St is written only with a numeric
+    // style and only when it is not the default of 1.
+    private static PdfDictionary BuildLabel(PdfName? style, PdfString? prefix, int number)
+    {
+        PdfDictionary label = new PdfDictionary();
+        if (style is not null)
+        {
+            label.Set(PdfName.Intern("S"), style);
+            if (number != 1)
+            {
+                label.Set(PdfName.Intern("St"), number);
+            }
+        }
+
+        if (prefix is not null)
+        {
+            label.Set(PdfName.Intern("P"), prefix);
+        }
+
+        return label;
+    }
+
+    // 3.37.0 (D-434, 0.10 merge-side): carries named destinations, page labels
+    // and the document language across a merge, remapping each page reference to
+    // the merged page order (source document d's pages start at pageOffsets[d]).
+    // A named-destination name used by more than one source resolves
+    // first-document-wins (a standard name-tree merge; renaming would need the
+    // referencing links rewritten). Page-label ranges never clash — the offsets
+    // keep each document's merged page indices distinct. (Merge keeps its own
+    // /Info title handling via MergeOptions.DocumentTitles, so /Info is not
+    // carried here.)
+    private static void CarryMergedStructures(PageBuilder builder, IReadOnlyList<PdfDocument> documents, int[] pageOffsets)
+    {
+        for (int d = 0; d < documents.Count; d++)
+        {
+            if (documents[d].Catalog.TryGetValue(PdfName.Intern("Lang"), out PdfPrimitive? lang) && lang is not null)
+            {
+                builder.SetLanguage(documents[d].Objects.Resolve(lang));
+                break;
+            }
+        }
+
+        List<PageBuilder.KeptDestination> dests = new List<PageBuilder.KeptDestination>();
+        HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int d = 0; d < documents.Count; d++)
+        {
+            foreach (KeyValuePair<string, PdfDestination> entry in DestinationReader.GetNamedDestinations(documents[d]))
+            {
+                if (entry.Value.PageIndex >= 0 && entry.Value.PageIndex < documents[d].PageCount && seen.Add(entry.Key))
+                {
+                    dests.Add(new PageBuilder.KeptDestination(entry.Key, pageOffsets[d] + entry.Value.PageIndex, entry.Value));
+                }
+            }
+        }
+
+        if (dests.Count > 0)
+        {
+            builder.SetNamedDestinations(dests);
+        }
+
+        PdfArray nums = new PdfArray(System.Array.Empty<PdfPrimitive>());
+        for (int d = 0; d < documents.Count; d++)
+        {
+            List<PageLabelRange>? ranges = ReadPageLabels(documents[d]);
+            if (ranges is null)
+            {
+                continue;
+            }
+
+            for (int p = 0; p < documents[d].PageCount; p++)
+            {
+                if (ResolveLabel(ranges, p, out PdfName? style, out PdfString? prefix, out int number))
+                {
+                    nums.Add(new PdfInteger(pageOffsets[d] + p));
+                    nums.Add(BuildLabel(style, prefix, number));
+                }
+            }
+        }
+
+        if (nums.Count > 0)
+        {
+            PdfDictionary pageLabels = new PdfDictionary();
+            pageLabels.Set(PdfName.Intern("Nums"), nums);
+            builder.SetPageLabels(pageLabels);
+        }
+    }
+
+    // 3.37.0 (D-434, 0.10): carries the single source document's language
+    // (/Lang) and information dictionary (/Info — title, author, dates, …)
+    // through a rotate/reorder rebuild, which previously dropped both. Neither
+    // references a page, so there is nothing to remap; the values are resolved
+    // (any indirect value inlined) and carried verbatim.
+    private static void CarryLanguageAndInfo(PageBuilder builder, PdfDocument document)
+    {
+        if (document.Catalog.TryGetValue(PdfName.Intern("Lang"), out PdfPrimitive? lang) && lang is not null)
+        {
+            builder.SetLanguage(document.Objects.Resolve(lang));
+        }
+
+        if (document.Trailer.TryGetValue(PdfName.Intern("Info"), out PdfPrimitive? infoRef) && infoRef is not null
+            && document.Objects.Resolve(infoRef) is PdfDictionary info && info.Count > 0)
+        {
+            PdfDictionary infoCopy = new PdfDictionary();
+            foreach (KeyValuePair<PdfName, PdfPrimitive> entry in info)
+            {
+                infoCopy.Set(entry.Key, document.Objects.Resolve(entry.Value));
+            }
+
+            builder.SetDocumentInfo(infoCopy);
+        }
+    }
+
+    // Rebuilds an outline subtree, mapping each item's source page index to its
+    // output position (sourceToNew). An unresolved index, or one that maps to a
+    // dropped page (-1), becomes a title-only bookmark.
+    private static List<OutlineNode> RemapOutlineItems(IReadOnlyList<OutlineItem> items, int[] sourceToNew)
+    {
+        List<OutlineNode> result = new List<OutlineNode>(items.Count);
+        foreach (OutlineItem item in items)
+        {
+            int mapped = item.DestinationPageIndex >= 0 && item.DestinationPageIndex < sourceToNew.Length
+                ? sourceToNew[item.DestinationPageIndex]
+                : -1;
+            List<OutlineNode> children = RemapOutlineItems(item.Children, sourceToNew);
+            result.Add(new OutlineNode(item.Title, mapped, children));
+        }
+
+        return result;
     }
 
     // ── Reorder ───────────────────────────────────────────────────────────
@@ -497,10 +1012,19 @@ public static class PageOperations
     /// A permutation of zero-based page indices specifying the new order.
     /// Must contain exactly one entry per page.
     /// </param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from the source
+    /// (<see cref="Chuvadi.Pdf.Documents.PdfDocument.CaptureEncryptionLock"/>) to
+    /// keep its encryption on the output (3.37.0, D-421); null writes the output
+    /// unencrypted, as before.
+    /// </param>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
     public static void ReorderPages(
         Stream output,
         PdfDocument document,
-        IReadOnlyList<int> newOrder)
+        IReadOnlyList<int> newOrder,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "written", () =>
         {
@@ -540,8 +1064,11 @@ public static class PageOperations
                 builder.AddPage(document.Pages[idx], document.Objects);
             }
 
+            PreserveStructures(builder, document, newOrder);
+            builder.PreserveEncryption = preserveEncryption;
+            WarnIfStructureTreeDropped(document);
             builder.Write(output);
-        });
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // ── PageBuilder (private helper) ──────────────────────────────────────
@@ -557,6 +1084,26 @@ public static class PageOperations
         // Re-based merged outline (top-level nodes), or null when no outline is
         // carried. Set by the outline-preserving Merge overload before Write.
         private List<OutlineNode>? _outlineRoots;
+
+        // 3.37.0 (D-434, 0.10): the source document's language (/Lang) and
+        // information dictionary (/Info — title and the rest of the metadata),
+        // carried verbatim through a single-document rebuild so rotate/reorder
+        // no longer drop them. Null when the source has none.
+        private PdfPrimitive? _language;
+        private PdfDictionary? _info;
+
+        // 3.37.0 (D-434, 0.10): named destinations kept through a rebuild, each
+        // with the OUTPUT page index its (remapped) target lands on and the
+        // original view. Emitted as the catalog's /Names /Dests name tree so
+        // that /GoTo links that reference a destination by name still resolve.
+        private List<KeptDestination>? _namedDests;
+
+        // 3.37.0 (D-434, 0.10): the output /PageLabels dictionary, built by the
+        // caller (verbatim for an identity order, re-expressed for a reorder so
+        // each page keeps its own label). Null when the source has none.
+        private PdfDictionary? _pageLabels;
+
+        internal readonly record struct KeptDestination(string Name, int OutputPageIndex, PdfDestination Destination);
 
         internal PageBuilder()
         {
@@ -577,6 +1124,8 @@ public static class PageOperations
 
         internal EncryptionOptions? Encryption { get; set; }
 
+        internal SourceEncryptionLock? PreserveEncryption { get; set; }
+
         internal void AddFormSource(FormSource source)
         {
             _formSources.Add(source);
@@ -585,6 +1134,112 @@ public static class PageOperations
         internal void SetOutline(List<OutlineNode> roots)
         {
             _outlineRoots = roots;
+        }
+
+        // 3.37.0 (0.10): carry the source /Lang verbatim (already resolved).
+        internal void SetLanguage(PdfPrimitive language)
+        {
+            _language = language;
+        }
+
+        // 3.37.0 (0.10): carry the source /Info dictionary verbatim (its values
+        // already resolved/inlined by the caller, which holds the resolver).
+        internal void SetDocumentInfo(PdfDictionary info)
+        {
+            _info = info;
+        }
+
+        // 3.37.0 (0.10): carry the source's named destinations, already remapped
+        // to output page indices (destinations whose page was dropped are not in
+        // the list).
+        internal void SetNamedDestinations(List<KeptDestination> destinations)
+        {
+            _namedDests = destinations;
+        }
+
+        // 3.37.0 (0.10): carry the output /PageLabels dictionary (already built
+        // and remapped by the caller).
+        internal void SetPageLabels(PdfDictionary pageLabels)
+        {
+            _pageLabels = pageLabels;
+        }
+
+        // Builds the catalog /Names value carrying a /Dests name tree. A single
+        // leaf node whose /Names array lists (key, destination) pairs sorted by
+        // key, as a name tree requires (PDF 32000-1:2008 §7.9.6). Each value is
+        // an explicit destination array pointing at the output page.
+        private static PdfDictionary BuildNamesTree(List<KeptDestination> destinations, List<PdfObjectId> pageIds)
+        {
+            List<KeptDestination> sorted = new List<KeptDestination>(destinations);
+            sorted.Sort(static (a, b) => string.CompareOrdinal(a.Name, b.Name));
+
+            PdfArray names = new PdfArray(Array.Empty<PdfPrimitive>());
+            foreach (KeptDestination kept in sorted)
+            {
+                names.Add(new PdfString(Encoding.Latin1.GetBytes(kept.Name)));
+                names.Add(EncodeDestination(kept.Destination, new PdfReference(pageIds[kept.OutputPageIndex])));
+            }
+
+            PdfDictionary destsTree = new PdfDictionary();
+            destsTree.Set(PdfName.Intern("Names"), names);
+
+            PdfDictionary namesDict = new PdfDictionary();
+            namesDict.Set(PdfName.Intern("Dests"), destsTree);
+            return namesDict;
+        }
+
+        // Encodes a resolved destination back to an explicit destination array
+        // [page /Kind params …] (PDF 32000-1:2008 Table 151), pointing at pageRef.
+        private static PdfArray EncodeDestination(PdfDestination destination, PdfReference pageRef)
+        {
+            List<PdfPrimitive> items = new List<PdfPrimitive> { pageRef };
+            switch (destination.Kind)
+            {
+                case PdfDestinationKind.Fit:
+                    items.Add(PdfName.Intern("Fit"));
+                    break;
+                case PdfDestinationKind.FitB:
+                    items.Add(PdfName.Intern("FitB"));
+                    break;
+                case PdfDestinationKind.FitH:
+                    items.Add(PdfName.Intern("FitH"));
+                    items.Add(Coord(destination.Top));
+                    break;
+                case PdfDestinationKind.FitBH:
+                    items.Add(PdfName.Intern("FitBH"));
+                    items.Add(Coord(destination.Top));
+                    break;
+                case PdfDestinationKind.FitV:
+                    items.Add(PdfName.Intern("FitV"));
+                    items.Add(Coord(destination.Left));
+                    break;
+                case PdfDestinationKind.FitBV:
+                    items.Add(PdfName.Intern("FitBV"));
+                    items.Add(Coord(destination.Left));
+                    break;
+                case PdfDestinationKind.FitR:
+                    items.Add(PdfName.Intern("FitR"));
+                    items.Add(Coord(destination.Left));
+                    items.Add(Coord(destination.Bottom));
+                    items.Add(Coord(destination.Right));
+                    items.Add(Coord(destination.Top));
+                    break;
+                default:
+                    items.Add(PdfName.Intern("XYZ"));
+                    items.Add(Coord(destination.Left));
+                    items.Add(Coord(destination.Top));
+                    items.Add(Coord(destination.Zoom));
+                    break;
+            }
+
+            return new PdfArray(items.ToArray());
+        }
+
+        // A destination coordinate or zoom becomes a PdfReal, or PdfNull when
+        // absent ("leave unchanged", PDF 32000-1:2008 §12.3.2.2).
+        private static PdfPrimitive Coord(double? value)
+        {
+            return value is double d ? new PdfReal(d) : PdfNull.Value;
         }
 
         // OPS-02: the optional-content properties of each source document, kept
@@ -1050,13 +1705,42 @@ public static class PageOperations
                 catalogDict.Set(OcProperties, optionalContent);
             }
 
+            // 3.37.0 (0.10): carry the source document's language.
+            if (_language is not null)
+            {
+                catalogDict.Set(PdfName.Intern("Lang"), _language);
+            }
+
+            // 3.37.0 (0.10): re-emit the named destinations as a /Names /Dests
+            // name tree, each pointing at its remapped output page. Links that
+            // reference a destination by name keep working.
+            if (_namedDests is not null && _namedDests.Count > 0)
+            {
+                catalogDict.Set(PdfName.Intern("Names"), BuildNamesTree(_namedDests, pageIds));
+            }
+
+            // 3.37.0 (0.10): carry the (remapped) page labels.
+            if (_pageLabels is not null)
+            {
+                catalogDict.Set(PdfName.Intern("PageLabels"), _pageLabels);
+            }
+
             allObjects.Add(new PdfIndirectObject(catalogId, catalogDict));
 
             // Build trailer.
             PdfDictionary trailer = new PdfDictionary();
             trailer.Set(PdfName.Root, new PdfReference(catalogId));
 
-            PdfWriter.Write(output, allObjects, trailer, Encryption);
+            // 3.37.0 (0.10): carry the source /Info (title and the rest of the
+            // document metadata) as its own indirect object.
+            if (_info is not null && _info.Count > 0)
+            {
+                PdfObjectId infoId = new PdfObjectId(nextId++, 0);
+                allObjects.Add(new PdfIndirectObject(infoId, _info));
+                trailer.Set(PdfName.Intern("Info"), new PdfReference(infoId));
+            }
+
+            PdfWriter.Write(output, allObjects, trailer, Encryption, preserveEncryption: PreserveEncryption);
         }
 
         // ── Object collection ──────────────────────────────────────────────

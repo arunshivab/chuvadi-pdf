@@ -79,11 +79,39 @@ public sealed class ImagePdfOptions
     /// </summary>
     public bool ExpandTiffFrames { get; init; } = true;
 
+    /// <summary>
+    /// Gets or initialises whether a multi-frame (animated) GIF expands to one PDF
+    /// page per frame. When false (the default) only the first frame converts —
+    /// dropping a GIF into a document yields a single page, matching the usual
+    /// intent. Set true to render every frame as its own page. Default: false.
+    /// </summary>
+    public bool ExpandGifFrames { get; init; }
+
     /// <summary>Gets or initialises the document's /Title metadata.</summary>
     public string? Title { get; init; }
 
     /// <summary>Gets or initialises the document's /Author metadata.</summary>
     public string? Author { get; init; }
+
+    /// <summary>
+    /// Gets or initialises a sink for non-fatal decode warnings (3.37.0 cp8, D-731).
+    /// When set, every warning the image decoders raise — a later animation frame
+    /// that could not be decoded, or truncated image data — is delivered here, and
+    /// conversion keeps the frames it did decode. When <see langword="null"/> (the
+    /// default) <see cref="ExpandGifFrames"/> refuses a GIF whose later frame is
+    /// damaged with an <see cref="Chuvadi.Pdf.Images.ImageException"/> rather than
+    /// silently writing a shorter document; set this to accept the good frames and
+    /// be told what was dropped.
+    /// </summary>
+    public Action<string>? OnWarning { get; init; }
+
+    /// <summary>
+    /// Gets or initialises the image-decoder size ceilings (3.37.0 cp8, D-731).
+    /// When <see langword="null"/> (the default) <see cref="Chuvadi.Pdf.Images.ImageDecodeLimits.Default"/>
+    /// is used. Set a custom instance to raise or lower the per-image, frame-count
+    /// and total-animation-pixel limits for the images being converted.
+    /// </summary>
+    public Chuvadi.Pdf.Images.ImageDecodeLimits? DecodeLimits { get; init; }
 }
 
 /// <summary>
@@ -195,6 +223,79 @@ public static class ImagePdfConverter
             {
                 AddFramePage(builder, frame, opts);
             }
+            return;
+        }
+
+        ImageFormat sniffed = ImageEmbedder.Sniff(image);
+
+        if (opts.ExpandGifFrames && sniffed == ImageFormat.Gif)
+        {
+            // Route decoder warnings to the caller. With no sink, a damaged later
+            // frame must not silently shorten the document (cp3 threw): collect
+            // the warnings and, if any, either forward them (sink set) or refuse
+            // the file (no sink) — D-731, F-3.
+            List<string> warnings = new List<string>();
+            List<ImageFrame> frames = GifDecoder.DecodeAll(image, opts.DecodeLimits, warnings.Add);
+            if (warnings.Count > 0)
+            {
+                if (opts.OnWarning is null)
+                {
+                    throw new Chuvadi.Pdf.Images.ImageException(
+                        "GIF has frames that could not be decoded: " + warnings[0]
+                        + " Set ImagePdfOptions.OnWarning to accept the good frames instead of refusing the file.");
+                }
+
+                foreach (string warning in warnings)
+                {
+                    opts.OnWarning(warning);
+                }
+            }
+
+            foreach (ImageFrame frame in frames)
+            {
+                AddFramePage(builder, frame, opts);
+            }
+            return;
+        }
+
+        // GIF (single frame) and PNG go through the decoders, which can raise
+        // warnings and enforce the decode limits; route both to the caller
+        // (D-731, F-3). GIF has no raw-embed fast path, so decoding it here is
+        // what the default path already did. PNG keeps its raw-IDAT fast path
+        // unless the caller asked for warnings or custom limits.
+        if (sniffed == ImageFormat.Gif)
+        {
+            // G-3 (D-755): the single-frame path applies the same rule as the
+            // expand path above — with no sink, a decoder warning (for example a
+            // truncated LZW stream) must refuse the file, not silently write a
+            // frame whose missing pixels are filled with palette index 0. GIF
+            // conversion is new in 3.37.0, so no caller depends on the old lenient
+            // behaviour. With a sink set, the warnings are forwarded and the
+            // partial image is written, as before.
+            List<string> gifWarnings = new List<string>();
+            ImageFrame gifFrame = GifDecoder.Decode(image, opts.DecodeLimits, gifWarnings.Add);
+            if (gifWarnings.Count > 0)
+            {
+                if (opts.OnWarning is null)
+                {
+                    throw new Chuvadi.Pdf.Images.ImageException(
+                        "GIF could not be fully decoded: " + gifWarnings[0]
+                        + " Set ImagePdfOptions.OnWarning to accept the partial image instead of refusing the file.");
+                }
+
+                foreach (string warning in gifWarnings)
+                {
+                    opts.OnWarning(warning);
+                }
+            }
+
+            AddFramePage(builder, gifFrame, opts);
+            return;
+        }
+
+        if (sniffed == ImageFormat.Png && (opts.OnWarning is not null || opts.DecodeLimits is not null))
+        {
+            AddFramePage(builder, PngDecoder.Decode(image, opts.DecodeLimits, opts.OnWarning), opts);
             return;
         }
 

@@ -41,6 +41,16 @@ public sealed class PixelBuffer
             throw new ArgumentOutOfRangeException(nameof(height), "Height must be positive.");
         }
 
+        // 3.37.0 cp5 (D-708, F-1): the backing array is width × height × 4 bytes.
+        // Reject in 64-bit before the int multiply wraps to a smaller positive
+        // length (which would later index out of range); image decoders refuse
+        // oversized dimensions earlier with ImageException.
+        if ((long)width * height * 4 > Array.MaxLength)
+        {
+            throw new ArgumentOutOfRangeException(nameof(width),
+                $"A {width}×{height} pixel buffer exceeds the maximum array length.");
+        }
+
         Width = width;
         Height = height;
         _pixels = new byte[width * height * 4];

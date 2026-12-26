@@ -39,7 +39,8 @@ internal static class PdfAConformanceCheck
         PdfAConformance conformance,
         List<string> violations)
     {
-        Checker checker = new Checker(store, conformance == PdfAConformance.PdfA1B);
+        bool cmykOutputIntent = HasCmykOutputIntent(rootRef, store);
+        Checker checker = new Checker(store, conformance == PdfAConformance.PdfA1B, cmykOutputIntent);
         checker.WalkAllObjects(rootRef);
         for (int i = 0; i < document.PageCount; i++)
         {
@@ -51,11 +52,53 @@ internal static class PdfAConformanceCheck
         checker.Report(violations);
     }
 
+    // 3.37.0 (#76): true when the catalog carries an OutputIntent whose
+    // DestOutputProfile is a four-component (CMYK) ICC profile, which makes
+    // DeviceCMYK colour permissible throughout the document.
+    private static bool HasCmykOutputIntent(PdfPrimitive rootRef, PdfObjectStore store)
+    {
+        if (store.Resolve(rootRef) is not PdfDictionary catalog)
+        {
+            return false;
+        }
+
+        if (store.Resolve(Entry(catalog, "OutputIntents")) is not PdfArray intents)
+        {
+            return false;
+        }
+
+        foreach (PdfPrimitive item in intents)
+        {
+            if (store.Resolve(item) is not PdfDictionary intent)
+            {
+                continue;
+            }
+
+            if (store.Resolve(Entry(intent, "DestOutputProfile")) is not PdfStream profile)
+            {
+                continue;
+            }
+
+            if (store.Resolve(Entry(profile.Dictionary, "N")) is PdfInteger n && n.Value == 4)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static PdfPrimitive Entry(PdfDictionary dict, string key)
+        => dict.TryGetValue(PdfName.Intern(key), out PdfPrimitive? value) && value is not null
+            ? value
+            : PdfNull.Value;
+
     private sealed class Checker
     {
         private readonly PdfObjectStore _store;
         private readonly bool _partOne;
         private readonly string _level;
+        private readonly bool _cmykOutputIntent;
         private readonly HashSet<object> _scanned = new HashSet<object>(ReferenceEqualityComparer.Instance);
         private readonly Stack<(PdfStream Stream, PdfDictionary? Resources)> _pending = new Stack<(PdfStream, PdfDictionary?)>();
 
@@ -72,11 +115,12 @@ internal static class PdfAConformanceCheck
         private bool _fileAttachment;
         private string? _noAppearance;
 
-        public Checker(PdfObjectStore store, bool partOne)
+        public Checker(PdfObjectStore store, bool partOne, bool cmykOutputIntent)
         {
             _store = store;
             _partOne = partOne;
             _level = partOne ? "PDF/A-1b" : "PDF/A-2b";
+            _cmykOutputIntent = cmykOutputIntent;
         }
 
         public void Report(List<string> violations)
@@ -106,9 +150,9 @@ internal static class PdfAConformanceCheck
                 violations.Add("PDF/A-1b does not allow transparency: a page or a form it draws has a transparency group (/Group /S /Transparency).");
             }
 
-            if (_deviceCmyk)
+            if (_deviceCmyk && !_cmykOutputIntent)
             {
-                violations.Add(_level + " allows DeviceCMYK colour only with a CMYK output intent; a page uses DeviceCMYK and the output intent is RGB.");
+                violations.Add(_level + " allows DeviceCMYK colour only with a CMYK output intent; a page uses DeviceCMYK and the output intent is not CMYK.");
             }
 
             if (_partOne && _optionalContent)

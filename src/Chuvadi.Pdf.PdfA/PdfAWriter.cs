@@ -27,6 +27,10 @@ namespace Chuvadi.Pdf.PdfA;
 /// <summary>Writes PDF/A-1b and PDF/A-2b conforming documents.</summary>
 public static class PdfAWriter
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static PdfAResult Write(Stream output, PdfDocument document, PdfAOptions options) => Write(output, document, options, false);
+
     private const string Producer = "Chuvadi PDF/A";
 
     /// <summary>
@@ -39,7 +43,8 @@ public static class PdfAWriter
     /// <param name="options">The conformance options.</param>
     /// <returns>The write result.</returns>
     /// <exception cref="ArgumentNullException">A parameter is null.</exception>
-    public static PdfAResult Write(Stream output, PdfDocument document, PdfAOptions options)
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
+    public static PdfAResult Write(Stream output, PdfDocument document, PdfAOptions options, bool allowSignatureInvalidation = false)
     {
         return PdfWriteGuard.Run(document, "converted", () =>
         {
@@ -106,9 +111,13 @@ public static class PdfAWriter
 
             // 3.36.0 (PDA-01 part 3): a CID font whose declared /W widths do not
             // match its embedded program's glyph advances (the ReportLab width
-            // bug, ISO 19005-2 §6.2.11.5) is refused; correcting the widths would
-            // move glyphs on the page, so it is a violation, not a fix.
-            CheckCidWidths(document, store, violations);
+            // bug, ISO 19005-2 §6.2.11.5). 3.37.0 (D-434, Tier 0 / PDF/A
+            // regression): the check is conformance-level-aware — refused for
+            // PDF/A-1b (where such output fails veraPDF), a warning for 2b (which
+            // veraPDF accepts), so Chrome-printed input converts again as it did
+            // on 3.35.0. Correcting the widths would move glyphs, so it is never
+            // silently rewritten.
+            CheckCidWidths(document, store, options.Conformance == PdfAConformance.PdfA1B, violations, warnings);
 
             // 3.36.0 (PDA-01 part 3, D-417(2)=a): the same width-consistency rule
             // (ISO 19005-2 §6.2.11.5) for simple embedded TrueType fonts. Only the
@@ -120,7 +129,7 @@ public static class PdfAWriter
             // fallback, and only symbolic fonts are checked (a non-symbolic font's
             // codes are governed by its encoding, not the raw cmap), so a mapping
             // that cannot be made unambiguously is skipped rather than guessed.
-            CheckSimpleFontWidths(document, store, violations);
+            CheckSimpleFontWidths(document, store, options.Conformance == PdfAConformance.PdfA1B, violations, warnings);
 
             byte[] icc = options.OutputIntentIccProfile ?? SrgbIccProfile.Load();
             OutputIntentBuilder.Result intent = OutputIntentBuilder.Build(
@@ -211,7 +220,7 @@ public static class PdfAWriter
             output.Write(bytes, 0, bytes.Length);
 
             return new PdfAResult(true, violations, warnings);
-        });
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // A text entry of the document information dictionary, or null.
@@ -732,7 +741,15 @@ public static class PdfAWriter
                 }
 
                 int flags = annot.GetInteger(PdfName.Intern("F"), 0);
-                if ((flags & (FlagHidden | FlagInvisible)) != 0)
+
+                // H-13 (D-490): an annotation shown nowhere — Hidden, Invisible,
+                // or NoView with the Print flag clear — is removed, not made
+                // visible. Before, a NoView-and-not-printed annotation was given
+                // the Print flag and had NoView cleared, so it appeared on screen
+                // and in print.
+                bool shownNowhere = (flags & (FlagHidden | FlagInvisible)) != 0
+                    || (((flags & FlagNoView) != 0) && ((flags & FlagPrint) == 0));
+                if (shownNowhere)
                 {
                     removed = true;
                     continue;
@@ -855,7 +872,7 @@ public static class PdfAWriter
     // ReportLab bug writes widths that do not match, which veraPDF rejects
     // (ISO 19005-2 §6.2.11.5); correcting them would move glyphs, so the file
     // is refused rather than silently rewritten.
-    private static void CheckCidWidths(PdfDocument document, PdfObjectStore store, List<string> violations)
+    private static void CheckCidWidths(PdfDocument document, PdfObjectStore store, bool part1, List<string> violations, List<string> warnings)
     {
         HashSet<int> done = new HashSet<int>();
         foreach (CidFont font in CollectCidFonts(document, store))
@@ -865,9 +882,22 @@ public static class PdfAWriter
                 continue;
             }
 
-            violations.Add(
-                "A CID font's /W widths do not match its embedded program's glyph advances, "
-                + "so PDF/A conformance cannot be assured; re-embed the font with correct widths.");
+            // D-434 (Tier 0 / PDF/A regression): strict for 1b (the output
+            // fails veraPDF there), a warning for 2b (veraPDF accepts it), so a
+            // Chrome-printed file converts for 2b as it did on 3.35.0 instead of
+            // being refused by a check stricter than veraPDF.
+            if (part1)
+            {
+                violations.Add(
+                    "A CID font's /W widths do not match its embedded program's glyph advances, "
+                    + "so PDF/A conformance cannot be assured; re-embed the font with correct widths.");
+            }
+            else
+            {
+                warnings.Add(
+                    "A CID font's /W widths do not match its embedded program's glyph advances; "
+                    + "accepted for PDF/A-2b but the font should be re-embedded with correct widths.");
+            }
         }
     }
 
@@ -876,7 +906,7 @@ public static class PdfAWriter
     private readonly record struct SimpleTrueTypeFont(
         int FontObjectNumber, PdfDictionary FontDict, PdfDictionary Descriptor);
 
-    private static void CheckSimpleFontWidths(PdfDocument document, PdfObjectStore store, List<string> violations)
+    private static void CheckSimpleFontWidths(PdfDocument document, PdfObjectStore store, bool part1, List<string> violations, List<string> warnings)
     {
         List<SimpleTrueTypeFont> fonts = CollectSimpleTrueTypeFonts(document, store);
         if (fonts.Count == 0)
@@ -905,10 +935,21 @@ public static class PdfAWriter
                 continue;
             }
 
-            violations.Add(
-                "A simple TrueType font's /Widths do not match its embedded program's glyph "
-                + "advances for glyphs it renders, so PDF/A conformance cannot be assured; "
-                + "re-embed the font with correct widths.");
+            // D-434 (Tier 0 / PDF/A regression): level-aware, as CheckCidWidths.
+            if (part1)
+            {
+                violations.Add(
+                    "A simple TrueType font's /Widths do not match its embedded program's glyph "
+                    + "advances for glyphs it renders, so PDF/A conformance cannot be assured; "
+                    + "re-embed the font with correct widths.");
+            }
+            else
+            {
+                warnings.Add(
+                    "A simple TrueType font's /Widths do not match its embedded program's glyph "
+                    + "advances for glyphs it renders; accepted for PDF/A-2b but the font should "
+                    + "be re-embedded with correct widths.");
+            }
         }
     }
 

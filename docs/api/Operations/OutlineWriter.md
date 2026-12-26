@@ -23,7 +23,17 @@ Where each bookmark goes depends on how its `OutlineEntry` was made (3.33.0):
 __static__
 
 ```csharp
-static void Apply(Stream output, PdfDocument document, IReadOnlyList<OutlineEntry> entries)
+static void Apply(Stream output, PdfDocument document, IReadOnlyList<OutlineEntry> entries) => Apply(output, document, entries, null, false)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `Apply`
+
+__static__
+
+```csharp
+static void Apply(Stream output, PdfDocument document, IReadOnlyList<OutlineEntry> entries, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false)
 ```
 
 Writes `entries` as the document outline and emits the result to `output`. An empty list writes no outline (and removes any existing one from the catalog).
@@ -32,7 +42,9 @@ Writes `entries` as the document outline and emits the result to `output`. An em
 
 - `output` — The stream to write the updated PDF to.
 - `document` — The source document.
-- `entries` — The top-level bookmarks, in order. <exception cref="ArgumentNullException"> Thrown when any argument is null. </exception> <exception cref="ArgumentException"> An entry's `OutlineEntry.Source` was not read from `document`. </exception>
+- `entries` — The top-level bookmarks, in order.
+- `preserveEncryption` — A lock captured from an encrypted source (`PdfDocument.CaptureEncryptionLock`) to keep its encryption on the output (3.37.0, D-421); null writes the output unencrypted, as before. <exception cref="ArgumentNullException"> Thrown when any argument is null. </exception> <exception cref="ArgumentException"> An entry's `OutlineEntry.Source` was not read from `document`. </exception>
+- `allowSignatureInvalidation` — When `false` (the default) and the source carries a digital signature, the write is refused with a `SignedDocumentModificationException`, because rewriting the file invalidates the signature; pass `true` to rewrite anyway, reporting the voided signature through `OnWarning` (3.37.0, D-530).
 
 ---
 

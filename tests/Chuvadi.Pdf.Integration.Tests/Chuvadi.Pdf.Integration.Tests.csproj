@@ -32,6 +32,15 @@
     <ProjectReference Include="..\..\src\Chuvadi.Pdf.Svg\Chuvadi.Pdf.Svg.csproj" />
     <ProjectReference Include="..\..\src\Chuvadi.Pdf.Watermark\Chuvadi.Pdf.Watermark.csproj" />
     <ProjectReference Include="..\..\src\Chuvadi.Pdf.Redaction\Chuvadi.Pdf.Redaction.csproj" />
+    <!-- D-508 item 2: render repro for vector redaction (redact, then rasterize
+         to confirm no stroke ink survives in the region). -->
+    <ProjectReference Include="..\..\src\Chuvadi.Pdf.Rendering\Chuvadi.Pdf.Rendering.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Whole-file object oracle (xref + raw scan); D-508 §A: Indic flatten
+         tests check the whole file, not the lazily-loaded object set. -->
+    <Compile Include="..\Shared\PdfFileOracle.cs" Link="Shared\PdfFileOracle.cs" />
   </ItemGroup>
 
   <ItemGroup>

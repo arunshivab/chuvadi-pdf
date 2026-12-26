@@ -29,17 +29,39 @@ public static class TextRunExtractor
             if (op is TextOp t) { raw.Add(BuildRawRun(t)); }
         }
 
-        // Reading-order detection: group by baseline (Y), sort lines T→B, runs L→R.
+        // The page's dominant reading orientation, from the direction its glyphs
+        // advance in page space. For ordinary +x text this is the standard
+        // orientation and the oriented keys below equal the raw page X / −Y, so
+        // the sort is identical to the historical baseline-Y / origin-X one.
+        // Content pre-flipped to cancel its /Rotate (negative glyph advances)
+        // advances along −x; its oriented keys put it back into reading order.
+        List<(double Dx, double Dy, double Weight)> advances = new(raw.Count);
+        foreach (RawRun r in raw)
+        {
+            advances.Add((r.AdvanceX, r.AdvanceY, r.GlyphCount));
+        }
+
+        Chuvadi.Pdf.Primitives.TextReadingOrientation orientation = Chuvadi.Pdf.Primitives.TextReadingOrientation.FromAdvances(advances);
+
+        // Reading-order detection: group by cross-line key, order lines earliest
+        // first, runs along the writing direction within a line.
         raw.Sort((a, b) =>
         {
-            // Baseline distance threshold: half a line height counts as same line.
-            double lineThreshold = Math.Max(a.FontSize, b.FontSize) * 0.5;
-            if (Math.Abs(a.BaselineY - b.BaselineY) < lineThreshold)
+            // Line distance threshold: half a line height counts as same line.
+            // Uses the magnitude of the font size: a negative font size (text
+            // flipped through its matrix) must still give a positive threshold,
+            // or no two runs ever group onto a line and the along-line order is
+            // lost. Abs is identity for ordinary positive sizes.
+            double lineThreshold = Math.Max(Math.Abs(a.FontSize), Math.Abs(b.FontSize)) * 0.5;
+            double lineA = orientation.LineKey(a.OriginX, a.BaselineY);
+            double lineB = orientation.LineKey(b.OriginX, b.BaselineY);
+            if (Math.Abs(lineA - lineB) < lineThreshold)
             {
-                return a.OriginX.CompareTo(b.OriginX);
+                return orientation.AlongKey(a.OriginX, a.BaselineY)
+                    .CompareTo(orientation.AlongKey(b.OriginX, b.BaselineY));
             }
-            // PDF Y goes UP, so higher Y is higher on the page → earlier in reading.
-            return b.BaselineY.CompareTo(a.BaselineY);
+
+            return lineA.CompareTo(lineB);
         });
 
         List<TextRun> runs = new(raw.Count);
@@ -101,6 +123,23 @@ public static class TextRunExtractor
         Rect bounds = TransformedBounds(t.Transform, t.Glyphs.Count, tsMinX, tsMinY, tsMaxX, tsMaxY);
         (double bx, double by) = t.Transform.Apply(0, 0);
 
+        // The run's advance vector in page space: its last glyph's end minus its
+        // first glyph's origin. This is the direction the text actually
+        // progresses (independent of the transform's +x axis), which is what
+        // decides the page's reading orientation. A zero vector (empty run) does
+        // not vote.
+        double advX = 0.0;
+        double advY = 0.0;
+        if (t.Glyphs.Count > 0)
+        {
+            DisplayListGlyph first = t.Glyphs[0];
+            DisplayListGlyph last = t.Glyphs[t.Glyphs.Count - 1];
+            (double fx, double fy) = t.Transform.Apply(first.X, first.Y);
+            (double ex, double ey) = t.Transform.Apply(last.X + last.Advance, last.Y);
+            advX = ex - fx;
+            advY = ey - fy;
+        }
+
         return new RawRun
         {
             Unicode = sb.ToString(),
@@ -108,6 +147,9 @@ public static class TextRunExtractor
             Glyphs = positions,
             OriginX = bx,
             BaselineY = by,
+            AdvanceX = advX,
+            AdvanceY = advY,
+            GlyphCount = t.Glyphs.Count,
             FontSize = t.FontSize,
             Style = t.Style,
             Layers = t.Layers,
@@ -146,6 +188,9 @@ public static class TextRunExtractor
         public IReadOnlyList<GlyphPosition> Glyphs { get; init; } = Array.Empty<GlyphPosition>();
         public double OriginX { get; init; }
         public double BaselineY { get; init; }
+        public double AdvanceX { get; init; }
+        public double AdvanceY { get; init; }
+        public int GlyphCount { get; init; }
         public double FontSize { get; init; }
 
         public FontStyle Style { get; init; } = FontStyle.Default;

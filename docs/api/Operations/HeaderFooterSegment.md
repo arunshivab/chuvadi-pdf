@@ -2,7 +2,7 @@
 
 **Class** in `Chuvadi.Pdf.Operations` (Operations)
 
-One header/footer segment exactly as `HeaderFooter.Apply` draws it on a page: token-substituted text plus placement in PDF page coordinates (origin bottom-left, points). Produced by `HeaderFooter.ResolveSegments`.
+One header/footer segment exactly as `HeaderFooter.Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, Chuvadi.Pdf.Operations.HeaderFooterOptions)` draws it on a page: token-substituted text plus placement in PDF page coordinates (origin bottom-left, points). Produced by `HeaderFooter.ResolveSegments`.
 
 ```csharp
 public sealed class HeaderFooterSegment

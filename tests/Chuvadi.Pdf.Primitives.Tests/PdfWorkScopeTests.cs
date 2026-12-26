@@ -3,6 +3,7 @@
 // PHASE: 3.24 — embedding API: the ambient work scope (A3, A4).
 
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
@@ -118,5 +119,57 @@ public sealed class PdfWorkScopeTests
         PdfWorkScope.IsAbort(new PdfLimitExceededException("x", 1, 2)).Should().BeTrue();
         PdfWorkScope.IsAbort(new PdfParseException("bad")).Should().BeFalse();
         PdfWorkScope.IsAbort(new InvalidOperationException()).Should().BeFalse();
+    }
+
+    [Fact]
+    public void ReportWarning_OutsideAScope_DoesNothing()
+    {
+        PdfWorkScope.Current.Should().BeNull();
+
+        // No open scope and therefore no receiver: the call is a silent no-op.
+        PdfWorkScope.ReportWarning(new PdfWarning(PdfWarningKind.Jbig2RecoveryApplied, null, "x", "y"));
+    }
+
+    [Fact]
+    public void ReportWarning_DeliversToTheScopesReceiver()
+    {
+        List<PdfWarning> received = new List<PdfWarning>();
+        using (PdfWorkScope.Enter(null, default, received.Add))
+        {
+            PdfWorkScope.ReportWarning(new PdfWarning(PdfWarningKind.Jbig2RecoveryApplied, 3, "subj", "reason"));
+        }
+
+        received.Should().ContainSingle();
+        received[0].Kind.Should().Be(PdfWarningKind.Jbig2RecoveryApplied);
+        received[0].PageNumber.Should().Be(3);
+        received[0].Subject.Should().Be("subj");
+        received[0].Reason.Should().Be("reason");
+    }
+
+    [Fact]
+    public void ReportWarning_DeliversToTheNearestScopeWithAReceiver()
+    {
+        List<PdfWarning> outerReceived = new List<PdfWarning>();
+        List<PdfWarning> innerReceived = new List<PdfWarning>();
+
+        using (PdfWorkScope.Enter(null, default, outerReceived.Add))
+        {
+            // Inner scope carries a receiver of its own: it wins over the outer one.
+            using (PdfWorkScope.Enter(null, default, innerReceived.Add))
+            {
+                PdfWorkScope.ReportWarning(new PdfWarning(PdfWarningKind.Jbig2RecoveryApplied, null, "a", "b"));
+            }
+
+            // Inner scope carries no receiver: delivery falls through to the outer one.
+            using (PdfWorkScope.Enter(null))
+            {
+                PdfWorkScope.ReportWarning(new PdfWarning(PdfWarningKind.Jbig2RecoveryApplied, null, "c", "d"));
+            }
+        }
+
+        innerReceived.Should().ContainSingle();
+        innerReceived[0].Subject.Should().Be("a");
+        outerReceived.Should().ContainSingle();
+        outerReceived[0].Subject.Should().Be("c");
     }
 }

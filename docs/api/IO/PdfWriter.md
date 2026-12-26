@@ -14,6 +14,33 @@ public static class PdfWriter
 
 ## Methods
 
+### `WriteLinearized`
+
+__static__
+
+```csharp
+static void WriteLinearized(Stream output, IEnumerable<PdfIndirectObject> objects, PdfDictionary trailer) => WriteLinearized(output, objects, trailer, null, false, null)
+```
+
+Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).
+
+### `KeepReachableFromTrailer`
+
+__static__
+
+```csharp
+static List<PdfIndirectObject> KeepReachableFromTrailer(IEnumerable<PdfIndirectObject> objects, PdfDictionary trailer)
+```
+
+Returns only the objects reachable from the trailer by following every indirect reference (through dictionaries, arrays and stream dictionaries), starting from `/Root`, `/Info`, `/Encrypt` and `/ID`. Objects not reachable — orphans the pipeline left behind, such as the deeper members of an over-deep form chain that redaction blanked, or a flattened annotation's appearance stream — are dropped, so their bytes never reach the file (D-507/D-508 F-1). A single trailer walk; callers that must not leak orphaned plaintext (redaction, annotation flattening) run it just before writing.
+
+**Parameters**
+
+- `objects` — The candidate indirect objects.
+- `trailer` — The trailer whose references define reachability.
+
+**Returns:** The reachable subset, preserving the input order.
+
 ### `Write`
 
 __static__
@@ -30,12 +57,14 @@ Writes a complete PDF file containing the given indirect objects.
 - `objects` — The indirect objects to include. Object 0 (the free list head) is added automatically and must not be included by the caller.
 - `trailer` — The trailer dictionary. `/Size` is computed automatically. `/Root` must be set by the caller.
 
+**Remarks:** This low-level overload writes the object list it is given and has no `Chuvadi.Pdf.Documents.PdfDocument` to inspect, so it applies no signed-document guard of its own: a caller assembling objects that carry a signature is responsible for the signature policy. Document-level write paths (save, merge, stamp, repair and the rest) enforce that policy before they reach here (3.37.0, D-632).
+
 ### `WriteLinearized`
 
 __static__
 
 ```csharp
-static void WriteLinearized(Stream output, IEnumerable<PdfIndirectObject> objects, PdfDictionary trailer)
+static void WriteLinearized(Stream output, IEnumerable<PdfIndirectObject> objects, PdfDictionary trailer, SourceEncryptionLock? preserveEncryption = null, bool allowSignatureInvalidation = false, Action<PdfWarning>? onWarning = null)
 ```
 
 Writes a linearized (Fast Web View) PDF.
@@ -45,8 +74,11 @@ Writes a linearized (Fast Web View) PDF.
 - `output` — Writable output stream.
 - `objects` — Indirect objects to write.
 - `trailer` — Trailer dictionary with /Root.
+- `preserveEncryption` — A lock captured from an encrypted source document. Linearized output cannot yet carry encryption (3.37.0, D-421), so a non-null lock throws `PdfEncryptionException` rather than silently writing a decrypted copy. Null (the default) is the normal path.
+- `allowSignatureInvalidation` — When `false` (the default) and the objects carry a digital signature (a signed `/ByteRange` or a catalog `/Perms`), linearizing is refused with `LinearizedWriteNotSupportedException`, because renumbering the file invalidates the signature (3.37.0, D-528). Set `true` to linearize it anyway, producing a file whose signature no longer verifies.
+- `onWarning` — Optional sink notified when a signed document is linearized under `allowSignatureInvalidation`: it receives a `PdfWarningKind.SignaturesInvalidated` warning so the voided signature is observable, since the writer has no `PdfDocument` of its own (3.37.0, D-530). Null (the default) linearizes silently.
 
-**Remarks:** Per ISO 32000-1 Annex F, the output is laid out so that the first page can be rendered after reading only the file's prefix. Encryption is not yet supported in combination with linearization.
+**Remarks:** Per ISO 32000-1 Annex F, the output is laid out so that the first page can be rendered after reading only the file's prefix. Encryption is not yet supported in combination with linearization. <exception cref="PdfEncryptionException"> Thrown when `preserveEncryption` is non-null, because linearization cannot yet preserve a source document's encryption. </exception> <exception cref="LinearizedWriteNotSupportedException"> Thrown when the objects carry a signature and `allowSignatureInvalidation` is `false`. </exception>
 
 ### `Write`
 

@@ -18,6 +18,14 @@ EncryptionOptions? Encryption
 
 Gets the encryption to apply to the filled document, or null (the default) to write it unencrypted. A source opened with a password is decrypted in memory, so without this option the filled copy is not encrypted; pass the encryption again to keep the form protected.
 
+### `PreserveEncryption`
+
+```csharp
+SourceEncryptionLock? PreserveEncryption
+```
+
+Gets a lock captured from an encrypted source (`Documents.PdfDocument.CaptureEncryptionLock`) to keep its encryption on the filled copy (3.37.0, D-421), or null (the default) to write unencrypted. Ignored when `Encryption` is set (that encryption is applied instead).
+
 ### `UnknownFields`
 
 ```csharp

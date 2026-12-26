@@ -113,9 +113,13 @@ public static class XfaRenderer
             // Run embedded scripts per the requested mode. Scripts execute after the
             // data merge so they observe merged values, and before pagination so the
             // computed values flow through layout. Each script fails soft.
-            RunScripts(root, options.ScriptMode);
+            RunScripts(root, options.ScriptMode, options.ScriptDiagnostics);
 
-            PdfDocumentBuilder builder = PdfDocumentBuilder.Create();
+            // 3.37.0 (backlog #80): enable the bundled LiPi faces so form text in
+            // Tamil/Indic (and other non-WinAnsi scripts) renders with real glyphs
+            // instead of '?'. WinAnsi text is unaffected — it still draws with its
+            // standard font; only non-WinAnsi runs route to the LiPi faces.
+            PdfDocumentBuilder builder = PdfDocumentBuilder.Create().UseLipiFonts();
 
             foreach (XfaComposedPage composed in XfaPaginator.Compose(root))
             {
@@ -126,10 +130,17 @@ public static class XfaRenderer
             byte[] bytes = builder.ToByteArray();
             output.Write(bytes, 0, bytes.Length);
             return true;
-        }, passThrough: ex => ex is XfaRenderException or XfaScriptException);
+            // D-530: XFA rendering builds a brand-new static PDF (PdfDocumentBuilder
+            // above) from the source's XFA template and data; the signed source is
+            // read-only and is never rewritten, and the rendered output never carries
+            // the source's signature. So there is no signature to invalidate, and the
+            // shared signature guard is skipped. (Scope note for Arun: confirm this —
+            // XFA render is a derive-new-document path, like rasterizing a page, not a
+            // rewrite of the signed file.)
+        }, passThrough: ex => ex is XfaRenderException or XfaScriptException, checkSignatures: false);
     }
 
-    private static void RunScripts(XfaSubform root, XfaScriptMode mode)
+    private static void RunScripts(XfaSubform root, XfaScriptMode mode, System.Collections.Generic.ICollection<string>? diagnostics)
     {
         if (mode == XfaScriptMode.None)
         {
@@ -144,14 +155,14 @@ public static class XfaRenderer
 
         if (mode == XfaScriptMode.Full)
         {
-            XfaScriptRunner.RunInitialize(root, host);
+            XfaScriptRunner.RunInitialize(root, host, diagnostics);
         }
 
-        XfaScriptRunner.RunCalculate(root, host);
+        XfaScriptRunner.RunCalculate(root, host, diagnostics);
 
         if (mode == XfaScriptMode.Full)
         {
-            XfaScriptRunner.RunValidate(root, host);
+            XfaScriptRunner.RunValidate(root, host, diagnostics);
         }
     }
 

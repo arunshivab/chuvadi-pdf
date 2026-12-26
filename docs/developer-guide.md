@@ -192,6 +192,31 @@ using PdfDocument doc = PdfDocument.Open("input.pdf");
 string svg = new SvgRenderer().RenderPage(doc, 0);
 ```
 
+### Transparency groups, CMYK compositing and /AIS (3.37.0)
+
+The raster renderer composites a transparency group whose blend colour space is
+DeviceCMYK (or ICCBased with four components) **in CMYK**, so separable blend
+modes act per channel. Groups that paint under `/AIS` (alpha-is-shape) or are
+knockout groups composite through a shape channel, so `/AIS` and knockout are
+exact, including in CMYK. Everything else renders exactly as in earlier releases.
+
+Known limitations:
+
+- A CMYK or shape-channel group uses a full-page extra buffer. Past an internal
+  size (≈8 Mpx) or nesting-depth (4) bound it falls back **silently** to ordinary
+  RGB compositing — there is no warning, as with the renderer's other memory
+  budgets. Raise `RenderOptions`/document limits only affects the hard memory
+  cap, not these per-group bounds.
+- Non-separable blend modes (Hue, Saturation, Color, Luminosity) inside a CMYK
+  group are applied in RGB (their functions are undefined on subtractive CMYK),
+  matching Poppler and MuPDF.
+- A non-isolated CMYK/shape group with a Normal blend, and a non-isolated
+  knockout group, use the RGB compositing path; only non-Normal non-isolated
+  groups are treated as isolated.
+- A translucent constant-alpha CMYK fill keeps native CMYK in a shape-engaged
+  group (`/AIS` or knockout); in a plain isolated CMYK group its alpha still goes
+  through RGB.
+
 ---
 
 ## 5. Extracting text
@@ -750,6 +775,31 @@ catch (Exception ex)
     Console.Error.WriteLine($"Could not open PDF: {ex.Message}");
 }
 ```
+
+### Resource limits
+
+Every document carries a `PdfLimits` that bounds the work a hostile or malformed
+file can cause — decoded stream size, total memory, operator count, page-tree
+depth, graphics-state nesting. The defaults (`PdfLimits.Default`) suit ordinary
+documents; a limit that is reached throws `PdfLimitExceededException`. Set your
+own through `PdfOpenOptions.Limits`:
+
+```csharp
+PdfOpenOptions options = new()
+{
+    Limits = new PdfLimits { MaxDecodedStreamBytes = 1L << 30 }, // 1 GiB
+};
+using PdfDocument doc = PdfDocument.Open(path, options);
+```
+
+**Large single images.** `MaxDecodedStreamBytes` defaults to **256 MiB**, which
+is the decoded size of one stream — and a single very large scan can exceed it on
+its own. An A0 page scanned at 300 dpi in RGB is ≈ 418 MB decoded, so opening or
+rendering it with the default limit throws. If your application legitimately
+handles such scans, raise `MaxDecodedStreamBytes` (or use `PdfLimits.Unlimited`
+when the input is trusted). This is a deliberate choice, not a defect: the
+default protects a server that opens untrusted uploads from a decompression
+bomb, while a desktop tool for engineering drawings will want a higher ceiling.
 
 ---
 

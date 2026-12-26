@@ -9,6 +9,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Encryption;
 using Chuvadi.Pdf.Forms;
 using Chuvadi.Pdf.Primitives;
 
@@ -35,6 +36,10 @@ namespace Chuvadi.Pdf.Operations;
 /// </remarks>
 public static class OutlineWriter
 {
+    // ── 3.36.0 binary-compatibility overloads (D-535, P-1) ──────────────
+    /// <summary>Binary-compatibility overload for 3.36.0 callers; forwards to the 3.37.0 signature with its defaults (D-535, P-1).</summary>
+    public static void Apply(Stream output, PdfDocument document, IReadOnlyList<OutlineEntry> entries) => Apply(output, document, entries, null, false);
+
     /// <summary>
     /// Writes <paramref name="entries"/> as the document outline and emits the
     /// result to <paramref name="output"/>. An empty list writes no outline
@@ -43,16 +48,24 @@ public static class OutlineWriter
     /// <param name="output">The stream to write the updated PDF to.</param>
     /// <param name="document">The source document.</param>
     /// <param name="entries">The top-level bookmarks, in order.</param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output (3.37.0, D-421); null writes the output unencrypted, as before.
+    /// </param>
     /// <exception cref="ArgumentNullException">
     /// Thrown when any argument is null.
     /// </exception>
     /// <exception cref="ArgumentException">
     /// An entry's <see cref="OutlineEntry.Source"/> was not read from <paramref name="document"/>.
     /// </exception>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c> (3.37.0, D-530).</param>
     public static void Apply(
         Stream output,
         PdfDocument document,
-        IReadOnlyList<OutlineEntry> entries)
+        IReadOnlyList<OutlineEntry> entries,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
     {
         PdfWriteGuard.Run(document, "updated", () =>
         {
@@ -70,7 +83,7 @@ public static class OutlineWriter
             {
                 catalog.Remove(PdfName.Outlines);
                 rewriter.ReplaceObject(rewriter.CatalogId(), catalog);
-                rewriter.Write(output);
+                rewriter.Write(output, preserveEncryption);
                 return;
             }
 
@@ -98,8 +111,8 @@ public static class OutlineWriter
             catalog.Set(PdfName.Outlines, new PdfReference(rootId));
             rewriter.ReplaceObject(rewriter.CatalogId(), catalog);
 
-            rewriter.Write(output);
-        });
+            rewriter.Write(output, preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
     // Recursively allocates an id for each entry in a sibling list.
