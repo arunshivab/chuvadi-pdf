@@ -16,7 +16,7 @@ for everyone rather than convenient for one app.
 ## What ships
 
 The library is **35 packable `src/` projects** — 34 modules plus the
-`Chuvadi.Pdf` meta-package. (`Chuvadi.Pdf.Fonts.Cjk` is held out of 3.37.0 —
+`Chuvadi.Pdf` meta-package. (`Chuvadi.Pdf.Fonts.Cjk` is held out of 3.37.1 —
 `IsPackable=false` — because it bundles no faces yet; the
 `RenderOptions.CjkFallbackFont` API ships in `Chuvadi.Pdf.Fonts.Rendering`, and
 consumers supply their own `FallbackFont` until the subset faces are added.) Each
@@ -54,7 +54,7 @@ One version for the whole library (mono-versioning). All packages are stamped
 with the same `-p:Version=x.y.z`, which makes the inter-package dependency
 versions line up automatically (a `ProjectReference` becomes a package
 dependency at the same version). This matches the `git tag vX.Y.Z` release flow.
-The current released version is **3.36.0**.
+The current released version is **3.37.1**.
 
 ## Release checklist (every release)
 
@@ -85,8 +85,8 @@ that slipped in before the pack.
 
 ```powershell
 # 1. Tag the merged main commit with a signed, annotated tag, and push it.
-git tag -s v3.37.0 -m "Chuvadi v3.37.0"
-git push origin v3.37.0
+git tag -s v3.37.1 -m "Chuvadi v3.37.1"
+git push origin v3.37.1
 
 # 2. Check out the tag (detached) and produce every package at that version.
 #    pack.ps1 cleans bin/obj, builds Release, runs the full test suite, then
@@ -94,9 +94,9 @@ git push origin v3.37.0
 #    Pass the previous release as the baseline so SDK package validation fails
 #    the pack on any unintended public API break (brand-new packages, which have
 #    no baseline, are exempt automatically — D-535).
-git checkout v3.37.0
-.\build\pack.ps1 -Version 3.37.0 -BaselineVersion 3.36.0 -BaselineDir C:\Users\aruns\Documents\local-nuget
-#    -> artifacts\nupkg\*.nupkg   (all packages at 3.37.0)
+git checkout v3.37.1
+.\build\pack.ps1 -Version 3.37.1 -BaselineVersion 3.37.0 -BaselineDir C:\Users\aruns\Documents\local-nuget
+#    -> artifacts\nupkg\*.nupkg   (all packages at 3.37.1)
 
 # 3. Publish by FLAT-COPYING the .nupkg files into each local feed.
 #    Do NOT use `dotnet nuget push` for the local feeds — it creates a

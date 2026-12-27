@@ -160,15 +160,14 @@ internal static class LinearizedWriter
         // /Info): "other objects" (part 9) unless the first page uses them.
         public HashSet<PdfObjectId> CatalogLevel = new();
 
-        // The outline hierarchy (objects reached from /Outlines), and whether
-        // it belongs to the first page section (/PageMode /UseOutlines, or a
-        // first-page catalog back-reference). OutlinesReachedViaCatalog marks
-        // the latter: the outlines are first-page objects but carry no separate
-        // outline hint table (it is optional, ISO 32000-1 F.3.4), because they
-        // are already covered by the page offset and shared object hint tables.
+        // The outline hierarchy (objects reached from /Outlines), and whether it
+        // opens with the document (/PageMode /UseOutlines). When no page reaches
+        // the outlines they are a document-level group with their own outline
+        // hint table (first page section if OutlinesWithFirstPage, else part 9);
+        // when a page reaches them through the catalog they are that page's
+        // objects instead, with no outline hint table (D-957).
         public List<PdfObjectId> Outlines = new();
         public bool OutlinesWithFirstPage;
-        public bool OutlinesReachedViaCatalog;
     }
 
     private static Model Analyse(IList<PdfIndirectObject> objects, PdfDictionary trailer)
@@ -397,8 +396,7 @@ internal static class LinearizedWriter
     // The objects reachable from the given values, in depth-first natural
     // order, not entering (or listing) any object in the boundary.
     private static List<PdfObjectId> Reach(
-        Model m, List<PdfPrimitive> roots, HashSet<PdfObjectId> boundary, PdfObjectId? transparent = null,
-        HashSet<PdfObjectId>? reached = null)
+        Model m, List<PdfPrimitive> roots, HashSet<PdfObjectId> boundary, PdfObjectId? transparent = null)
     {
         List<PdfObjectId> order = new List<PdfObjectId>();
         HashSet<PdfObjectId> seen = new HashSet<PdfObjectId>();
@@ -418,8 +416,6 @@ internal static class LinearizedWriter
                     m.Values.TryGetValue(target, out PdfPrimitive? targetValue) &&
                     seen.Add(target))
                 {
-                    reached?.Add(target);
-
                     // A transparent object is walked through but not listed.
                     if (target != transparent)
                     {
@@ -442,18 +438,19 @@ internal static class LinearizedWriter
     {
         // A page's objects are those reachable from its page object, not going
         // up through /Parent (its inherited attributes are already its own).
-        // Page tree nodes, other pages, document-level objects and the outline
-        // hierarchy are boundaries: a link to another page does not make that
-        // page part of this one, and a page tree node is document-level however
-        // it is reached. A catalog-reached object the catalog's own entries lead
-        // to (such as /PieceInfo) is attributed to a page when only that page
-        // reaches it; objects two or more pages reach become shared (part 8),
-        // and objects no page reaches stay document-level (part 4/part 9).
+        // Page tree nodes, other pages and document-level objects are
+        // boundaries: a link to another page does not make that page part of
+        // this one, and a page tree node is document-level however it is
+        // reached. A catalog-reached object the catalog's own entries lead to —
+        // /PieceInfo, or the outline hierarchy under /Outlines — is attributed
+        // to a page when only that page reaches it (D-957: for any page, and the
+        // outline hierarchy included); objects two or more pages reach become
+        // shared, and objects no page reaches stay document-level (part 4/part
+        // 9 — the outline hierarchy then keeps its own outline hint table).
         HashSet<PdfObjectId> boundary = new HashSet<PdfObjectId>(m.TreeNodes);
         boundary.UnionWith(m.Pages);
         boundary.Add(m.Catalog);
         boundary.UnionWith(m.DocumentLevel);
-        boundary.UnionWith(m.Outlines);
 
         for (int pageIndex = 0; pageIndex < m.Pages.Count; pageIndex++)
         {
@@ -483,22 +480,8 @@ internal static class LinearizedWriter
             HashSet<PdfObjectId> pageBoundary = new HashSet<PdfObjectId>(boundary);
             pageBoundary.Remove(m.Catalog);
 
-            HashSet<PdfObjectId>? reached = pageIndex == 0 ? new HashSet<PdfObjectId>() : null;
             List<PdfObjectId> order = new List<PdfObjectId> { pageId };
-            order.AddRange(Reach(m, roots, pageBoundary, m.Catalog, reached));
-
-            // The outline hierarchy hangs off the catalog's /Outlines entry.
-            // When the first page reaches the catalog (so it can reach the
-            // outlines) without /PageMode /UseOutlines, the outline objects
-            // belong in the first page section but as ordinary first-page
-            // objects: they carry no separate outline hint table (F.3.4), since
-            // the page offset and shared object hint tables already locate them.
-            if (pageIndex == 0 && reached!.Contains(m.Catalog) && m.Outlines.Count > 0 &&
-                !m.OutlinesWithFirstPage)
-            {
-                m.OutlinesWithFirstPage = true;
-                m.OutlinesReachedViaCatalog = true;
-            }
+            order.AddRange(Reach(m, roots, pageBoundary, m.Catalog));
 
             foreach (PdfObjectId id in order)
             {
@@ -659,22 +642,22 @@ internal static class LinearizedWriter
             plan.FirstPage.Add(id);
         }
 
-        // The outline hierarchy follows page 1's objects in the first page
-        // section with /PageMode /UseOutlines, or when the first page reaches
-        // it through the catalog. In the /UseOutlines case it keeps its own
-        // outline hint table; reached only through the catalog it does not
-        // (OutlinesReachedViaCatalog), so it is not added to the outline group.
-        if (m.OutlinesWithFirstPage)
+        // D-957: when a page reaches the outline hierarchy through the catalog,
+        // the outlines are that page's objects — already placed above for the
+        // first page, or by the later-page/shared sections below — and carry no
+        // separate outline hint table (the page offset and shared object hint
+        // tables locate them). Only when no page reaches them is the outline
+        // hierarchy a document-level group with its own outline hint table:
+        // in the first page section with /PageMode /UseOutlines, else part 9.
+        bool outlinesPageOwned = m.Outlines.Exists(id => m.UsedBy.ContainsKey(id));
+        if (m.OutlinesWithFirstPage && !outlinesPageOwned)
         {
             foreach (PdfObjectId id in m.Outlines)
             {
                 if (placed.Add(id))
                 {
                     plan.FirstPage.Add(id);
-                    if (!m.OutlinesReachedViaCatalog)
-                    {
-                        plan.OutlineGroup.Add(id);
-                    }
+                    plan.OutlineGroup.Add(id);
                 }
             }
         }
@@ -718,9 +701,13 @@ internal static class LinearizedWriter
             }
         }
 
-        // Part 9: the outline hierarchy as one contiguous group (when it is not
-        // with the first page), then everything else in input order.
-        if (!m.OutlinesWithFirstPage)
+        // Part 9: the outline hierarchy as one contiguous group with its own
+        // outline hint table — only when it is document-level (no page reaches
+        // it) and not already with the first page — then everything else in
+        // input order. When a page reached the outlines they are already placed
+        // as that page's objects (no outline hint table), and fall through to
+        // the input-order sweep below only if somehow still unplaced.
+        if (!m.OutlinesWithFirstPage && !outlinesPageOwned)
         {
             foreach (PdfObjectId id in m.Outlines)
             {

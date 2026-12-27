@@ -185,27 +185,29 @@ public sealed class LinearizedWriterAnnexFTests
     }
 
     [Fact]
-    public void FirstPageReachingTheCatalog_KeepsCatalogAndPageTreeInPart4_ButOwnsThePieceInfo()
+    public void FirstPageReachingTheCatalog_KeepsCatalogAndPageTreeOutOfTheFirstPage_ButOwnsThePieceInfo()
     {
-        // D-919: a page tree node is a document-level object (ISO 32000-1
-        // F.2.4, "Document Catalog and Document-Level Objects (Part 4)") however
-        // it is reached, so it is never a first-page object even when page 1
-        // reaches it through a catalog back-reference. What page 1 reaches that
-        // way and is NOT document-level — here the catalog's /PieceInfo — is
-        // page 1's and sits in the first page section.
+        // D-919 / D-957: a page tree node is never a first-page object, even when
+        // page 1 reaches it through a catalog back-reference (ISO 32000-1 F.3.7:
+        // a page's section holds what it refers to "except page tree nodes or
+        // other page objects"; F.3.10 lists the page tree among the document's
+        // Other Objects). This writer places it before /O; the spec only requires
+        // that it lie outside the first page section, not specifically where. What
+        // page 1 reaches that is NOT a page tree node — here the catalog's
+        // /PieceInfo — is page 1's and sits in the first page section.
         LinFile f = LinFile.Write(LinDocs.CatalogLink(page: 0));
         int catalog = int.Parse(Regex.Match(f.Text, @"/Root (\d+) 0 R").Groups[1].Value, CultureInfo.InvariantCulture);
         long pageOne = f.ObjectOffsets[(int)f.Param("O")];
         long firstPageEnd = f.Param("E");
 
-        f.ObjectOffsets[catalog].Should().BeLessThan(pageOne, "the catalog itself stays in part 4");
+        f.ObjectOffsets[catalog].Should().BeLessThan(pageOne, "the catalog is a document-level object, outside the first page section");
         foreach (KeyValuePair<int, long> kvp in f.ObjectOffsets)
         {
             string body = f.ObjectBody(kvp.Key);
             if (body.Contains("/Type /Pages", StringComparison.Ordinal))
             {
                 kvp.Value.Should().BeLessThan(pageOne,
-                    "the page tree is document-level (part 4), not a first-page object");
+                    "a page tree node is not a first-page object (F.3.7)");
             }
 
             if (body.Contains("/X 1", StringComparison.Ordinal))
@@ -221,9 +223,10 @@ public sealed class LinearizedWriterAnnexFTests
     {
         // D-919, qpdf-version-independent: the page offset hint table's per-page
         // object count (ISO 32000-1 Table F.4, item 1) excludes the page tree
-        // node a catalog back-reference reaches (it is document-wide, F.2.9 /
-        // F.3.4) and includes the catalog's /PieceInfo for whichever single page
-        // reaches it.
+        // node a catalog back-reference reaches (F.3.7 excludes page tree nodes
+        // from a page's section; F.3.10 lists the page tree among Other Objects)
+        // and includes the catalog's /PieceInfo for whichever single page reaches
+        // it.
         LinFile first = LinFile.Write(LinDocs.CatalogLink(page: 0));
         List<PageHintEntry> firstPages = PageHintTable.Decode(first.HintBody, (int)first.Param("N"));
         firstPages[0].ObjectCount.Should().Be(5,
@@ -233,6 +236,28 @@ public sealed class LinearizedWriterAnnexFTests
         List<PageHintEntry> thirdPages = PageHintTable.Decode(third.HintBody, (int)third.Param("N"));
         thirdPages[2].ObjectCount.Should().Be(4,
             "page 3 owns its page object, content, annotation and the /PieceInfo it reaches through the catalog");
+    }
+
+    [Fact]
+    public void CatalogReachedOutlines_BelongToTheReachingPage_WithNoOutlineHintTable()
+    {
+        // D-957, qpdf-version-independent: an outline hierarchy a page reaches
+        // through the catalog is that page's objects (F.3.7/F.3.8), for any page,
+        // and carries no separate outline hint table (optional, F.4.4) — the hint
+        // stream's /O entry is absent.
+        LinFile c4 = LinFile.Write(LinDocs.CatalogLinkWithOutlines(useOutlines: false, 2));
+        List<PageHintEntry> c4p = PageHintTable.Decode(c4.HintBody, (int)c4.Param("N"));
+        c4p[2].ObjectCount.Should().Be(5,
+            "page 3 owns its page object, content, annotation and the two outline objects it reaches");
+        Regex.Match(c4.ObjectBody(c4.HintNumber), "/O ").Success.Should().BeFalse(
+            "outlines a page reaches get no separate outline hint table");
+
+        LinFile c6 = LinFile.Write(LinDocs.CatalogLinkWithOutlines(useOutlines: true, 0));
+        List<PageHintEntry> c6p = PageHintTable.Decode(c6.HintBody, (int)c6.Param("N"));
+        c6p[0].ObjectCount.Should().Be(6,
+            "page 1 owns its page object, content, shared font, annotation and the two outline objects");
+        Regex.Match(c6.ObjectBody(c6.HintNumber), "/O ").Success.Should().BeFalse(
+            "even with /UseOutlines, outlines a page reaches get no outline hint table");
     }
 
     [Fact]
@@ -682,6 +707,50 @@ internal static class LinDocs
         piece.Set(PdfName.Intern("X"), 1);
         o.Add(new PdfIndirectObject(new PdfObjectId(321, 0), piece));
         ((PdfDictionary)o[0].Value).Set(PdfName.Intern("PieceInfo"), R(321));
+        return (o, t);
+    }
+
+    // D-957: a catalog back-reference (a text annotation's /Data) on one or more
+    // pages, with an outline hierarchy hanging off the catalog's /Outlines. The
+    // listed pages reach the outlines through the catalog, so (3.37.1) the
+    // outlines are those pages' objects (shared when several reach them) and
+    // carry no separate outline hint table. page list [2] with useOutlines:false
+    // is the later-page case; [0] with useOutlines:true is the /UseOutlines case;
+    // [0, 2] is the multi-page (shared) case.
+    public static (List<PdfIndirectObject>, PdfDictionary) CatalogLinkWithOutlines(bool useOutlines, params int[] pages)
+    {
+        (List<PdfIndirectObject> o, PdfDictionary t) = SharedFont(3);
+        PdfDictionary outlines = new PdfDictionary();
+        outlines.Set(PdfName.Type, PdfName.Intern("Outlines"));
+        outlines.Set(PdfName.Intern("First"), R(201));
+        outlines.Set(PdfName.Intern("Last"), R(201));
+        outlines.Set(PdfName.Count, 1);
+        PdfDictionary item = new PdfDictionary();
+        item.Set(PdfName.Intern("Title"), new PdfString(Encoding.ASCII.GetBytes("Third page")));
+        item.Set(PdfName.Parent, R(200));
+        item.Set(PdfName.Intern("Dest"), new PdfArray(new PdfPrimitive[] { R(14), PdfName.Intern("Fit") }));
+        o.Add(new PdfIndirectObject(new PdfObjectId(200, 0), outlines));
+        o.Add(new PdfIndirectObject(new PdfObjectId(201, 0), item));
+        PdfDictionary cat = (PdfDictionary)o[0].Value;
+        cat.Set(PdfName.Intern("Outlines"), R(200));
+        if (useOutlines)
+        {
+            cat.Set(PdfName.Intern("PageMode"), PdfName.Intern("UseOutlines"));
+        }
+
+        int annotId = 320;
+        foreach (int page in pages)
+        {
+            PdfDictionary an = new PdfDictionary();
+            an.Set(PdfName.Type, PdfName.Intern("Annot"));
+            an.Set(PdfName.Intern("Subtype"), PdfName.Intern("Text"));
+            an.Set(PdfName.Intern("Rect"), Box());
+            an.Set(PdfName.Intern("Data"), R(1));
+            o.Add(new PdfIndirectObject(new PdfObjectId(annotId, 0), an));
+            ((PdfDictionary)FindObject(o, 10 + (2 * page)).Value).Set(PdfName.Intern("Annots"), new PdfArray(new PdfPrimitive[] { R(annotId) }));
+            annotId += 2;
+        }
+
         return (o, t);
     }
 

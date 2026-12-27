@@ -54,6 +54,9 @@ public sealed class LinearizedExternalCheckTests
         yield return new object[] { "catalog_link_page1" };
         yield return new object[] { "catalog_link_page3" };
         yield return new object[] { "signature_reference_to_catalog" };
+        yield return new object[] { "catalog_link_outline_page3" };
+        yield return new object[] { "catalog_link_outline_useoutlines" };
+        yield return new object[] { "catalog_link_outline_pages13" };
     }
 
     [Theory]
@@ -107,6 +110,9 @@ public sealed class LinearizedExternalCheckTests
             "catalog_link_page1" => LinDocs.CatalogLink(page: 0),
             "catalog_link_page3" => LinDocs.CatalogLink(page: 2),
             "signature_reference_to_catalog" => LinDocs.SignatureReferenceToCatalog(),
+            "catalog_link_outline_page3" => LinDocs.CatalogLinkWithOutlines(useOutlines: false, 2),
+            "catalog_link_outline_useoutlines" => LinDocs.CatalogLinkWithOutlines(useOutlines: true, 0),
+            "catalog_link_outline_pages13" => LinDocs.CatalogLinkWithOutlines(useOutlines: false, 0, 2),
             _ => LinDocs.Outlines(useOutlines: false),
         };
     }
