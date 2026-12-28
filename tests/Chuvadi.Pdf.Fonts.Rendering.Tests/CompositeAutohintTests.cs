@@ -85,6 +85,31 @@ public sealed class CompositeAutohintTests
         }
     }
 
+    // The box spans (100, 0) to (300, 707). Before 3.38.0 (D-1050) a part's own
+    // scale or turn was skipped, so a ")" made by turning "(" was drawn as "(".
+    [Theory]
+    [InlineData(0x0083, new[] { -16384, 0, 0, -16384 }, 200, -7, 200, 707)]     // half a turn
+    [InlineData(0x0083, new[] { 0, 16384, -16384, 0 }, -207, 800, 707, 200)]    // a quarter turn to the left
+    [InlineData(0x0043, new[] { -16384, 8192 }, 200, 700, 200, 353.5)]         // mirrored, half as high
+    [InlineData(0x000B, new[] { 8192 }, 550, 700, 100, 353.5)]                 // half size
+    [InlineData(0x080B, new[] { 8192 }, 300, 350, 100, 353.5)]                 // half size, offset scaled too
+    public void APartsOwnMatrix_IsApplied(int flags, int[] matrix, double x, double y, double width, double height)
+    {
+        System.ArgumentNullException.ThrowIfNull(matrix);
+        List<byte> glyph = [.. S16(-1), .. S16(0), .. S16(0), .. S16(0), .. S16(0), .. U16(flags), .. U16(BoxGlyphId), .. S16(500), .. S16(700)];
+        foreach (int value in matrix)
+        {
+            glyph.AddRange(S16(value));
+        }
+
+        RectangleF bounds = new TrueTypeLoader(BuildTtf(glyph.ToArray())).GetGlyphOutline(CompositeGlyphId).Outline.EndpointBounds();
+
+        bounds.X.Should().BeApproximately(x, 0.01);
+        bounds.Y.Should().BeApproximately(y, 0.01);
+        bounds.Width.Should().BeApproximately(width, 0.01);
+        bounds.Height.Should().BeApproximately(height, 0.01);
+    }
+
     private static (double Min, double Max) YExtremes(Path outline)
     {
         RectangleF bounds = outline.EndpointBounds();
@@ -94,10 +119,10 @@ public sealed class CompositeAutohintTests
     // ── Synthetic two-glyph TTF: glyph 1 = simple box, glyph 2 = composite
     //    referencing glyph 1 at dx=50, dy=0. No fpgm/prep → unhinted font. ──
 
-    private static byte[] BuildTtf()
+    private static byte[] BuildTtf(byte[]? composite = null)
     {
         byte[] g1 = PadEven(BuildBoxGlyph());
-        byte[] g2 = PadEven(BuildCompositeGlyph());
+        byte[] g2 = PadEven(composite ?? BuildCompositeGlyph());
         int[] locaBytes = [0, 0, g1.Length, g1.Length + g2.Length];
 
         byte[] head = BuildHead();

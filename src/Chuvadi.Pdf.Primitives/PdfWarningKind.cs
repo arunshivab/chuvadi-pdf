@@ -113,4 +113,21 @@ public enum PdfWarningKind
     /// the read-only source only, and the operation proceeds (3.37.0, D-632, N-1).
     /// </summary>
     StampSourceSignatureNotCarried,
+
+    /// <summary>
+    /// A page's text holds a character that the output format cannot carry (U+FFFE
+    /// or U+FFFF in SVG: XML allows neither, and a browser refuses the whole file).
+    /// The character is left out of the output's text and its glyph is still drawn,
+    /// if the font or the one that stands in for it has the glyph; the reason says
+    /// where (3.38.0, D-1074, D-1086). Text extraction keeps it.
+    /// </summary>
+    CharacterLeftOut,
+
+    /// <summary>
+    /// The file does not state the widths of some text, so where it is drawn depends
+    /// on the viewer, and redaction could not match its characters with a rectangle:
+    /// each text run the rectangle may touch was removed whole. The subject names the
+    /// fonts, the reason gives the number of runs (3.38.0, D-1114).
+    /// </summary>
+    TextPositionUncertain,
 }

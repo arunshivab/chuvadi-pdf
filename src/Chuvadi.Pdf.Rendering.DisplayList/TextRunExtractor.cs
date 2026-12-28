@@ -26,7 +26,7 @@ public static class TextRunExtractor
         List<RawRun> raw = new();
         foreach (RenderOp op in list)
         {
-            if (op is TextOp t) { raw.Add(BuildRawRun(t)); }
+            if (op is TextOp t) { raw.Add(BuildRawRun(t, raw.Count)); }
         }
 
         // The page's dominant reading orientation, from the direction its glyphs
@@ -78,12 +78,19 @@ public static class TextRunExtractor
                 fontWeight: r.Style.Weight,
                 slant: r.Style.Slant,
                 fontSize: r.FontSize,
-                layers: r.Layers));
+                layers: r.Layers)
+            {
+                ActualText = r.ActualText,
+                DrawOrder = r.DrawOrder,
+                Start = r.Start,
+                End = (r.Start.X + r.AdvanceX, r.Start.Y + r.AdvanceY),
+                Em = r.Em,
+            });
         }
         return runs;
     }
 
-    private static RawRun BuildRawRun(TextOp t)
+    private static RawRun BuildRawRun(TextOp t, int drawOrder)
     {
         System.Text.StringBuilder sb = new();
         List<GlyphPosition> positions = new(t.Glyphs.Count);
@@ -130,18 +137,25 @@ public static class TextRunExtractor
         // not vote.
         double advX = 0.0;
         double advY = 0.0;
+        (double X, double Y) start = (bx, by);
         if (t.Glyphs.Count > 0)
         {
             DisplayListGlyph first = t.Glyphs[0];
             DisplayListGlyph last = t.Glyphs[t.Glyphs.Count - 1];
             (double fx, double fy) = t.Transform.Apply(first.X, first.Y);
             (double ex, double ey) = t.Transform.Apply(last.X + last.Advance, last.Y);
+            start = (fx, fy);
             advX = ex - fx;
             advY = ey - fy;
         }
 
+        (double emX, double emY) = t.Transform.Apply(t.FontSize * t.HorizontalScaling, 0);
         return new RawRun
         {
+            ActualText = t.ActualText,
+            DrawOrder = drawOrder,
+            Start = start,
+            Em = Math.Sqrt(((emX - bx) * (emX - bx)) + ((emY - by) * (emY - by))),
             Unicode = sb.ToString(),
             Bounds = bounds,
             Glyphs = positions,
@@ -184,6 +198,10 @@ public static class TextRunExtractor
     private sealed class RawRun
     {
         public string Unicode { get; init; } = "";
+        public ActualTextSpan? ActualText { get; init; }
+        public int DrawOrder { get; init; }
+        public (double X, double Y) Start { get; init; }
+        public double Em { get; init; }
         public Rect Bounds { get; init; }
         public IReadOnlyList<GlyphPosition> Glyphs { get; init; } = Array.Empty<GlyphPosition>();
         public double OriginX { get; init; }

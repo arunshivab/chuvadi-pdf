@@ -96,32 +96,19 @@ public static class TextStamper
             ArgumentNullException.ThrowIfNull(document);
             ArgumentNullException.ThrowIfNull(template);
 
-            HashSet<int> targets = ResolveTargets(pageIndices, document.PageCount);
-            int total = document.PageCount;
-
-            StampWriter writer = new StampWriter(document);
-            MarkTextComposer composer = new MarkTextComposer(fontData);
-
-            for (int pageIndex = 0; pageIndex < total; pageIndex++)
+            StampPages(output, document, template, new TextStampOptions
             {
-                if (!targets.Contains(pageIndex))
-                {
-                    continue;
-                }
-
-                PdfPage page = document.Pages[pageIndex];
-                StampContext ctx = new StampContext(pageIndex + 1, total, filePath, timestamp);
-                string text = StampTokens.Resolve(template, ctx);
-
-                if (text.Length == 0)
-                {
-                    continue;
-                }
-
-                EmitStamp(writer, composer, pageIndex, page, text, anchor, marginX, marginY, fontSize, color);
-            }
-
-            writer.Write(output, null, preserveEncryption);
+                Anchor = anchor,
+                MarginX = marginX,
+                MarginY = marginY,
+                FontSize = fontSize,
+                Color = color,
+                PageIndices = pageIndices is null ? null : new HashSet<int>(pageIndices),
+                Numbering = null,
+                FilePath = filePath,
+                Timestamp = timestamp,
+                FontData = fontData,
+            }, preserveEncryption);
         }, allowSignatureInvalidation: allowSignatureInvalidation);
     }
 
@@ -178,40 +165,103 @@ public static class TextStamper
             ArgumentNullException.ThrowIfNull(template);
             ArgumentNullException.ThrowIfNull(numbering);
 
-            HashSet<int> targets = ResolveTargets(pageIndices, document.PageCount);
-            int total = document.PageCount;
-
-            StampWriter writer = new StampWriter(document);
-            MarkTextComposer composer = new MarkTextComposer(fontData);
-
-            for (int pageIndex = 0; pageIndex < total; pageIndex++)
+            StampPages(output, document, template, new TextStampOptions
             {
-                int? sequenceValue = numbering.ResolveValue(pageIndex);
-                if (sequenceValue is not int value)
-                {
-                    continue;
-                }
+                Anchor = anchor,
+                MarginX = marginX,
+                MarginY = marginY,
+                FontSize = fontSize,
+                Color = color,
+                PageIndices = pageIndices is null ? null : new HashSet<int>(pageIndices),
+                Numbering = numbering,
+                FilePath = filePath,
+                Timestamp = timestamp,
+                FontData = fontData,
+            }, preserveEncryption);
+        }, allowSignatureInvalidation: allowSignatureInvalidation);
+    }
 
-                if (!targets.Contains(pageIndex))
-                {
-                    continue;
-                }
+    /// <summary>
+    /// Stamps <paramref name="template"/> as <paramref name="options"/> describes:
+    /// one line of text or page numbers from any start value, optionally placed on
+    /// the page as a viewer shows it (<see cref="TextStampOptions.PlaceInDisplaySpace"/>)
+    /// (3.38.0, D-1029).
+    /// </summary>
+    /// <param name="output">The stream to write the updated PDF to.</param>
+    /// <param name="document">The source document.</param>
+    /// <param name="template">The text template (may contain tokens, e.g. <c>{number}</c>).</param>
+    /// <param name="options">Placement, appearance, numbering and token values.</param>
+    /// <param name="preserveEncryption">
+    /// A lock captured from an encrypted source
+    /// (<see cref="PdfDocument.CaptureEncryptionLock"/>) to keep its encryption on
+    /// the output; null (the default) writes the output unencrypted.
+    /// </param>
+    /// <param name="allowSignatureInvalidation">When <see langword="false"/> (the default) and the source carries a digital signature, the write is refused with a <c>SignedDocumentModificationException</c>, because rewriting the file invalidates the signature; pass <see langword="true"/> to rewrite anyway, reporting the voided signature through <c>OnWarning</c>.</param>
+    /// <exception cref="ArgumentNullException">
+    /// Thrown when <paramref name="output"/>, <paramref name="document"/>,
+    /// <paramref name="template"/>, or <paramref name="options"/> is null.
+    /// </exception>
+    public static void Apply(
+        Stream output,
+        PdfDocument document,
+        string template,
+        TextStampOptions options,
+        SourceEncryptionLock? preserveEncryption = null,
+        bool allowSignatureInvalidation = false)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        ArgumentNullException.ThrowIfNull(document);
+        ArgumentNullException.ThrowIfNull(template);
+        ArgumentNullException.ThrowIfNull(options);
 
-                PdfPage page = document.Pages[pageIndex];
-                string label = numbering.Format(value);
-                StampContext ctx = new StampContext(pageIndex + 1, total, filePath, timestamp, label);
-                string text = StampTokens.Resolve(template, ctx);
+        PdfWriteGuard.Run(
+            document,
+            "stamped",
+            () => StampPages(output, document, template, options, preserveEncryption),
+            allowSignatureInvalidation: allowSignatureInvalidation);
+    }
 
-                if (text.Length == 0)
-                {
-                    continue;
-                }
+    private static void StampPages(
+        Stream output,
+        PdfDocument document,
+        string template,
+        TextStampOptions options,
+        SourceEncryptionLock? preserveEncryption)
+    {
+        HashSet<int>? targets = options.PageIndices is null ? null : new HashSet<int>(options.PageIndices);
+        int total = document.PageCount;
 
-                EmitStamp(writer, composer, pageIndex, page, text, anchor, marginX, marginY, fontSize, color);
+        StampWriter writer = new StampWriter(document);
+        MarkTextComposer composer = new MarkTextComposer(options.FontData);
+
+        for (int pageIndex = 0; pageIndex < total; pageIndex++)
+        {
+            if (targets is not null && !targets.Contains(pageIndex))
+            {
+                continue;
             }
 
-            writer.Write(output, null, preserveEncryption);
-        }, allowSignatureInvalidation: allowSignatureInvalidation);
+            string? number = null;
+            if (options.Numbering is StampNumbering numbering)
+            {
+                if (numbering.ResolveValue(pageIndex) is not int value)
+                {
+                    continue;
+                }
+
+                number = numbering.Format(value);
+            }
+
+            StampContext ctx = new StampContext(pageIndex + 1, total, options.FilePath, options.Timestamp, number);
+            string text = StampTokens.Resolve(template, ctx);
+
+            if (text.Length > 0)
+            {
+                EmitStamp(writer, composer, pageIndex, document.Pages[pageIndex], text, options);
+            }
+        }
+
+        writer.Write(output, null, preserveEncryption);
     }
 
     // 3.36.0 (D-412): draws one line of stamp text on a page through the shared
@@ -223,19 +273,15 @@ public static class TextStamper
         int pageIndex,
         PdfPage page,
         string text,
-        StampAnchor anchor,
-        double marginX,
-        double marginY,
-        double fontSize,
-        ColorF color)
+        TextStampOptions options)
     {
-        double width = composer.Measure(text, fontSize);
+        double width = composer.Measure(text, options.FontSize);
         Transform placement = AnchorPlacement.ComputePlacement(
-            anchor, page.MediaBox, width, fontSize, marginX, marginY);
+            options.Anchor, page, options.PlaceInDisplaySpace, width, options.FontSize, options.MarginX, options.MarginY);
 
         string prefix = string.Create(CultureInfo.InvariantCulture, $"CvTs{pageIndex}F");
         ComposedMarkText composed = composer.Compose(
-            text, fontSize, color, writer.AllocateId, prefix);
+            text, options.FontSize, options.Color, writer.AllocateId, prefix);
 
         foreach (PdfIndirectObject obj in composed.FontObjects)
         {
@@ -254,21 +300,5 @@ public static class TextStamper
         sb.Append(composed.ContentFragment);
         sb.Append("Q\n");
         writer.AddOverlay(pageIndex, Encoding.Latin1.GetBytes(sb.ToString()));
-    }
-
-    private static HashSet<int> ResolveTargets(IEnumerable<int>? pageIndices, int pageCount)
-    {
-        if (pageIndices is null)
-        {
-            HashSet<int> all = new HashSet<int>();
-            for (int i = 0; i < pageCount; i++)
-            {
-                all.Add(i);
-            }
-
-            return all;
-        }
-
-        return new HashSet<int>(pageIndices);
     }
 }

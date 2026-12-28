@@ -556,7 +556,7 @@ internal static class ContentStreamWalker
             case "BMC":    // begin marked content (no property list)
                 if (operands.Count > 0)
                 {
-                    sink.BeginMarkedContent(ContentStrings.ExtractName(operands[0]), null);
+                    sink.BeginMarkedContent(ContentStrings.ExtractName(operands[0]), null, null);
                 }
                 break;
 
@@ -567,7 +567,7 @@ internal static class ContentStreamWalker
                     string mcProp = operands.Count > 1
                         ? ContentStrings.ExtractName(operands[1])
                         : string.Empty;
-                    sink.BeginMarkedContent(mcTag, mcProp.Length == 0 ? null : mcProp);
+                    sink.BeginMarkedContent(mcTag, mcProp.Length == 0 ? null : mcProp, ContentStrings.InlineActualText(operands));
                 }
                 break;
 

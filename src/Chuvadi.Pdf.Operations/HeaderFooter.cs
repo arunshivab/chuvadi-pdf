@@ -23,7 +23,8 @@ namespace Chuvadi.Pdf.Operations;
 /// intrudes. Header/footer text supports the same tokens as
 /// <see cref="TextStamper"/> (page numbers in several styles, file name/path,
 /// caller-supplied date/time, custom text), each with independent left/centre/
-/// right segments.
+/// right segments. Set <see cref="HeaderFooterOptions.Numbering"/> for a running
+/// <c>{number}</c> that starts at any value.
 /// </summary>
 public static class HeaderFooter
 {
@@ -111,8 +112,11 @@ public static class HeaderFooter
     /// <summary>
     /// Substitutes header/footer tokens in a single template for one page,
     /// using the same context <see cref="Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, Chuvadi.Pdf.Operations.HeaderFooterOptions)"/> builds (1-based page number,
-    /// total pages, <see cref="HeaderFooterOptions.FilePath"/> and
-    /// <see cref="HeaderFooterOptions.Timestamp"/>).
+    /// total pages, <see cref="HeaderFooterOptions.FilePath"/>,
+    /// <see cref="HeaderFooterOptions.Timestamp"/> and, since 3.38.0, the
+    /// <see cref="HeaderFooterOptions.Numbering"/> value for the page). On a page that
+    /// the numbering skips, <c>{number}</c> is empty here, while
+    /// <see cref="ResolveSegments"/> and <c>Apply</c> leave out the whole segment.
     /// </summary>
     /// <param name="template">Template text containing tokens such as <c>{page}</c>.</param>
     /// <param name="pageIndex">Zero-based page index.</param>
@@ -131,7 +135,10 @@ public static class HeaderFooter
 
     private static StampContext BuildContext(HeaderFooterOptions options, int pageIndex, int total)
     {
-        return new StampContext(pageIndex + 1, total, options.FilePath, options.Timestamp);
+        string? number = options.Numbering?.ResolveValue(pageIndex) is int value
+            ? options.Numbering.Format(value)
+            : null;
+        return new StampContext(pageIndex + 1, total, options.FilePath, options.Timestamp, number);
     }
 
     // Overlay model: draw header/footer in margins via the stamp writer; no
@@ -201,7 +208,7 @@ public static class HeaderFooter
 
             bool scale = options.Fit == PageContentFit.ReserveAndScale
                 || (options.Fit == PageContentFit.ScaleIfIntruding
-                    && ContentIntrudes(document, page, headerBand, footerBand));
+                    && ContentIntrudes(document, page, options, headerBand, footerBand));
 
             Transform contentTransform = Transform.Identity;
             if (scale && (headerBand > 0 || footerBand > 0) && pageH > headerBand + footerBand)
@@ -413,6 +420,13 @@ public static class HeaderFooter
             return;
         }
 
+        // 3.38.0 (D-1029): on a page the numbering skips, a segment that shows the
+        // number is left out whole, so no "Page " is left without its number.
+        if (options.Numbering is not null && ctx.Number is null && StampTokens.UsesNumber(template))
+        {
+            return;
+        }
+
         string text = StampTokens.Resolve(template, ctx);
         if (text.Length == 0)
         {
@@ -428,6 +442,23 @@ public static class HeaderFooter
         };
 
         segments.Add(new HeaderFooterSegment(band, align, text, x, baselineY, width, options.FontSize));
+    }
+
+    // 3.38.0 (D-1029): with PlaceInDisplaySpace the bands are on the page as shown,
+    // so when that differs from the unrotated MediaBox (a /Rotate or a CropBox) the
+    // content is followed to its shown position. Otherwise the edges are the
+    // MediaBox's and the 3.37.0 probe below still answers.
+    private static bool ContentIntrudes(
+        PdfDocument document, PdfPage page, HeaderFooterOptions options, double headerBand, double footerBand)
+    {
+        (PdfRectangle shown, Transform toUser) = Frame(page, options);
+        PdfRectangle media = page.MediaBox;
+        bool shownAsMediaBox = toUser.IsIdentity
+            && shown.X1 == media.X1 && shown.Y1 == media.Y1 && shown.X2 == media.X2 && shown.Y2 == media.Y2;
+
+        return shownAsMediaBox
+            ? ContentIntrudes(document, page, headerBand, footerBand)
+            : BandIntrusionProbe.Intrudes(document, page, shown, toUser, headerBand, footerBand);
     }
 
     // Heuristic intrusion probe: scans the page's content-stream numbers paired

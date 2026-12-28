@@ -8,8 +8,6 @@
 //                 aspect ratio, so the default xMidYMid meet would
 //                 letterbox and produce horizontally compressed output)
 //        v2.1.2 — per-glyph X positions; bold/italic style hints;
-//                 snap-tolerance for kerning gaps before space characters,
-//                 resilient to interleaved graphics-state ops (Word q/Q);
 //                 sub-pixel filled-rectangle thickening for Word borders;
 //                 ClipOp application via nested <g clip-path> groups;
 //                 font program embedding as @font-face data URLs so the
@@ -22,6 +20,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using Chuvadi.Pdf.Documents;
 using Chuvadi.Pdf.Fonts;
@@ -52,22 +51,10 @@ namespace Chuvadi.Pdf.Svg;
 /// outer flip is applied.
 /// </para>
 /// <para>
-/// v2.1.2/v2.1.3 text positioning: per-glyph X attributes on SVG
-/// <c>&lt;text&gt;</c> override the rendering font's natural advance widths.
-/// When an <c>@font-face</c> is registered for a run's BaseFont (see font
-/// embedding below), the embedded program's hmtx already encodes the
-/// correct glyph advances, and per-glyph X is suppressed so the font
-/// drives layout. When no embedded font is available, per-glyph X
-/// positions from PDF /Widths preserve inter-character spacing through
-/// the generic CSS fallback. The renderer also tracks per-line position
-/// across consecutive TextOps and shrinks excess gaps that appear before
-/// a space-starting run; with embedded fonts that shrink is suppressed,
-/// because the rendered run extent (hmtx-driven) can disagree with the
-/// gap calculation (/Widths-driven) and over-shrinking would visibly
-/// swallow the space. The DisplayList fold collapses Word's
-/// kern-before-space idiom into the surrounding run, so most TextOps no
-/// longer start with a bare space in the first place — making the
-/// suppressed shrink branch a rare path.
+/// Text positioning: every character has its own X, from the PDF's /Widths,
+/// spacing and TJ adjustments, whether its font is embedded or not. Until 3.38.0
+/// a run that starts with a space was moved up to the end of the run before it
+/// when its font was not embedded, so words closed up along the line.
 /// </para>
 /// <para>
 /// v2.1.2 path/border handling: filled rectangles with one dimension below
@@ -112,16 +99,21 @@ public sealed class SvgRenderer
         new(ReferenceEqualityComparer.Instance);
     private int _maskSeq;
 
-    // N-3 (D-495): per-BaseFont glyph-outline renderers (null when the font has no
-    // sfnt program), for drawing glyphs that map to no Unicode.
-    private Dictionary<string, Chuvadi.Pdf.Fonts.Rendering.FontRenderer?> _glyphRenderers =
-        new(StringComparer.Ordinal);
     private bool _unmappedGlyphWarned;
 
-    // v2.1.2 snap-tolerance parameters.
-    private const double KerningGapMinFraction = 0.2;
-    private const double KerningGapMaxFactor = 2.0;
-    private const double SameLineYTolerance = 0.5;
+    // 3.38.0 (D-1050, D-1086): the glyphs of each embedded font, for those that a text
+    // element would draw wrong; and (D-1074) the CSS family of each embedded
+    // font. By font dictionary: two subsets of one font on a page have the same name.
+    private Dictionary<PdfDictionary, CompositeFontGlyphs> _compositeGlyphs = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<PdfDictionary, string> _familyByFont = new(ReferenceEqualityComparer.Instance);
+
+    // The program each font has in the SVG.
+    private readonly Dictionary<PdfDictionary, byte[]> _programByFont = new(ReferenceEqualityComparer.Instance);
+
+    // The 1-based page being rendered, when known, and where characters that XML
+    // cannot carry stood on it.
+    private int? _pageNumber;
+    private readonly List<(double X, double Y, bool Drawn)> _leftOut = new();
 
     // v2.1.2 minimum visible thickness for axis-aligned rectangular fills.
     private const double MinVisibleThickness = 0.75;
@@ -191,7 +183,15 @@ public sealed class SvgRenderer
             return RenderPageAsRasterSvg(document, pageIndex, list);
         }
 
-        return Render(list, document.Objects);
+        _pageNumber = pageIndex + 1;
+        try
+        {
+            return Render(list, document.Objects);
+        }
+        finally
+        {
+            _pageNumber = null;
+        }
     }
 
     /// <summary>Renders one page of <paramref name="document"/> to UTF-8 bytes.</summary>
@@ -270,10 +270,8 @@ public sealed class SvgRenderer
         // order clean.
         Dictionary<string, string> familyByBaseFont = BuildFontRegistry(list, w, resolver);
 
-        // N-3 (D-495): per-font glyph-outline renderers, so a glyph that maps to
-        // no Unicode is drawn as its outline (like the raster sink) instead of a
-        // replacement character.
-        _glyphRenderers = BuildGlyphRenderers(list, resolver);
+        _leftOut.Clear();
+        _compositeGlyphs = BuildCompositeGlyphs(list, resolver);
 
         // 3.31.2: translate by the box's lower-left corner (all zeros when the
         // list was not built from a page, which changes nothing). 3.32.0 (P2):
@@ -282,7 +280,36 @@ public sealed class SvgRenderer
 
         RenderOpList(list, w, familyByBaseFont, resolver);
         w.CloseGroup();
+        WarnOfCharactersLeftOut();
         return w.ToSvgString();
+    }
+
+    // One warning for the page, with the place of each character.
+    private void WarnOfCharactersLeftOut()
+    {
+        if (_leftOut.Count == 0)
+        {
+            return;
+        }
+
+        string drawn = Places(true);
+        string notDrawn = Places(false);
+        Chuvadi.Pdf.Primitives.PdfWorkScope.ReportWarning(new Chuvadi.Pdf.Primitives.PdfWarning(
+            Chuvadi.Pdf.Primitives.PdfWarningKind.CharacterLeftOut,
+            _pageNumber,
+            "SVG text",
+            string.Create(CultureInfo.InvariantCulture, $"{_leftOut.Count} of the page's characters are U+FFFE or U+FFFF, which XML does not allow; they are left out of the SVG's text. Places are (x, y) in points.")
+                + (drawn.Length > 0 ? " Glyphs drawn: " + drawn + "." : string.Empty)
+                + (notDrawn.Length > 0 ? " Not drawn, because the font has no glyph for them: " + notDrawn + "." : string.Empty)));
+
+        string Places(bool wereDrawn)
+        {
+            const int MaxPlaces = 20;
+            List<string> places = _leftOut.Where(p => p.Drawn == wereDrawn)
+                .Select(p => string.Create(CultureInfo.InvariantCulture, $"({p.X:0.#}, {p.Y:0.#})")).ToList();
+            return string.Join(", ", places.Take(MaxPlaces))
+                + (places.Count > MaxPlaces ? string.Create(CultureInfo.InvariantCulture, $" and {places.Count - MaxPlaces} more") : string.Empty);
+        }
     }
 
     // The shown page box as (x, y, width, height) in user space: the
@@ -376,9 +403,6 @@ public sealed class SvgRenderer
         PageDisplayList list, SvgWriter w,
         Dictionary<string, string> familyByBaseFont, IPdfObjectResolver? resolver)
     {
-        double accumulatedShift = 0;
-        double prevLineY = double.NaN;
-        double prevEndX = double.NaN;
 
         Stack<int> clipsOpenedPerScope = new();
         clipsOpenedPerScope.Push(0);
@@ -436,8 +460,7 @@ public sealed class SvgRenderer
                         w.OpenGroup(extraAttrs: "opacity=\"0\"");
                     }
 
-                    EmitTextWithSnap(t, w, familyByBaseFont,
-                        ref accumulatedShift, ref prevLineY, ref prevEndX);
+                    EmitText(t, w, familyByBaseFont);
                     if (hidden)
                     {
                         w.CloseGroup();
@@ -793,19 +816,21 @@ public sealed class SvgRenderer
     /// construction fails (corrupt dictionary, unparseable ToUnicode),
     /// the embedder receives null and falls back to v2.1.4 behaviour.
     /// </remarks>
-    private static Dictionary<string, string> BuildFontRegistry(
+    private Dictionary<string, string> BuildFontRegistry(
         PageDisplayList list, SvgWriter w, IPdfObjectResolver? resolver)
     {
         Dictionary<string, string> familyByBaseFont = new(StringComparer.Ordinal);
+        _familyByFont.Clear();
+        _programByFont.Clear();
         if (resolver is null || list.FontDictsByKey.Count == 0)
         {
             return familyByBaseFont;
         }
-        HashSet<string> emittedFamilies = new(StringComparer.Ordinal);
+        Dictionary<string, byte[]> emittedFamilies = new(StringComparer.Ordinal);
         foreach (KeyValuePair<string, PdfDictionary> kv in list.FontDictsByKey)
         {
             string baseFont = ExtractBaseFontName(kv.Value);
-            if (familyByBaseFont.ContainsKey(baseFont)) { continue; }
+            if (_familyByFont.ContainsKey(kv.Value)) { continue; }
 
             PdfFont? pdfFont = null;
             try { pdfFont = PdfFont.FromDictionary(kv.Value, resolver); }
@@ -815,50 +840,62 @@ public sealed class SvgRenderer
                 kv.Value, baseFont, w, resolver, emittedFamilies, pdfFont);
             if (family is not null)
             {
-                familyByBaseFont[baseFont] = family;
+                _familyByFont[kv.Value] = family;
+                _programByFont[kv.Value] = emittedFamilies[family];
+                familyByBaseFont.TryAdd(baseFont, family);
             }
         }
         return familyByBaseFont;
     }
 
-    // N-3 (D-495): builds a glyph-outline renderer per BaseFont from the embedded
-    // sfnt program (null when the font has no usable program), so a glyph with no
-    // Unicode mapping can be drawn by its outline, as the raster sink does.
-    private static Dictionary<string, Chuvadi.Pdf.Fonts.Rendering.FontRenderer?> BuildGlyphRenderers(
-        PageDisplayList list, IPdfObjectResolver? resolver)
+    private Dictionary<PdfDictionary, CompositeFontGlyphs> BuildCompositeGlyphs(PageDisplayList list, IPdfObjectResolver? resolver)
     {
-        Dictionary<string, Chuvadi.Pdf.Fonts.Rendering.FontRenderer?> byBaseFont = new(StringComparer.Ordinal);
+        Dictionary<PdfDictionary, CompositeFontGlyphs> byFont = new(ReferenceEqualityComparer.Instance);
         if (resolver is null)
         {
-            return byBaseFont;
+            return byFont;
         }
 
-        foreach (KeyValuePair<string, PdfDictionary> kv in list.FontDictsByKey)
+        foreach (PdfDictionary dictionary in list.FontDictsByKey.Values)
         {
-            string baseFont = ExtractBaseFontName(kv.Value);
-            if (byBaseFont.ContainsKey(baseFont))
+            if (byFont.ContainsKey(dictionary))
             {
                 continue;
             }
 
-            Chuvadi.Pdf.Fonts.Rendering.FontRenderer? renderer = null;
-            byte[]? program = FontEmbedder.TryGetSfntProgram(kv.Value, resolver);
-            if (program is not null)
-            {
-                try
-                {
-                    renderer = new Chuvadi.Pdf.Fonts.Rendering.FontRenderer(program);
-                }
-                catch (Exception abortCheck) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(abortCheck))
-                {
-                    renderer = null;
-                }
-            }
+            PdfFont? font = null;
+            try { font = PdfFont.FromDictionary(dictionary, resolver); }
+            catch (Exception ex) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(ex)) { /* no glyphs: drawn as text */ }
 
-            byBaseFont[baseFont] = renderer;
+            _programByFont.TryGetValue(dictionary, out byte[]? embedded);
+            if (FontEmbedder.TryGetGlyphs(dictionary, font, resolver, embedded) is CompositeFontGlyphs glyphs)
+            {
+                byFont.Add(dictionary, glyphs);
+            }
         }
 
-        return byBaseFont;
+        return byFont;
+    }
+
+    // N-3 (D-495): the outline of the glyph a code draws, by the raster renderer's
+    // rules, for a glyph with no text of its own: from the embedded program, or from
+    // the font that stands in for one that is not embedded (D-1086). Null when there
+    // is none.
+    private static Chuvadi.Pdf.Fonts.Rendering.GlyphOutline? OutlineOfGlyph(TextOp op, DisplayListGlyph glyph)
+    {
+        if (op.Font is not DisplayListFont font)
+        {
+            return null;
+        }
+
+        if (font.IsEmbedded)
+        {
+            return font.GetGlyphId(glyph.GlyphId) is int id and >= 0 ? font.GetGlyphOutline(id) : null;
+        }
+
+        return font.GetSubstituteGlyphOutline(glyph.Code) is Chuvadi.Pdf.Graphics.Path outline
+            ? new Chuvadi.Pdf.Fonts.Rendering.GlyphOutline(outline, new Chuvadi.Pdf.Fonts.Rendering.GlyphMetrics(0, 0, 1000, default))
+            : null;
     }
 
     // N-3 (D-495): emits each unmapped glyph as an SVG <path> of its outline, in
@@ -868,23 +905,23 @@ public sealed class SvgRenderer
     // the shared text transform (which carries the page flip and Tz scaling).
     private void EmitGlyphOutlines(
         System.Collections.Generic.List<DisplayListGlyph> glyphs,
-        Chuvadi.Pdf.Fonts.Rendering.FontRenderer renderer,
-        AffineMatrix combined, double th, double fontSize, string fill, SvgWriter w)
+        Func<DisplayListGlyph, Chuvadi.Pdf.Fonts.Rendering.GlyphOutline?> outlineOf,
+        AffineMatrix combined, double th, double fontSize, string fill, string? opacity, SvgWriter w)
     {
         double safeTh = th != 0 && double.IsFinite(th) ? th : 1.0;
         foreach (DisplayListGlyph g in glyphs)
         {
-            Chuvadi.Pdf.Fonts.Rendering.GlyphOutline outline;
+            Chuvadi.Pdf.Fonts.Rendering.GlyphOutline? outline;
             try
             {
-                outline = renderer.GetGlyphOutline(g.GlyphId);
+                outline = outlineOf(g);
             }
             catch (Exception abortCheck) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(abortCheck))
             {
                 continue;
             }
 
-            if (outline.IsEmpty)
+            if (outline is null || outline.IsEmpty)
             {
                 continue;
             }
@@ -896,7 +933,7 @@ public sealed class SvgRenderer
                 continue;
             }
 
-            w.EmitPath(PathToSvg(geom, _opts.Precision), fill, null, 0, "nonzero", null);
+            w.EmitPath(PathToSvg(geom, _opts.Precision), fill, null, 0, "nonzero", opacity);
         }
     }
 
@@ -1364,13 +1401,10 @@ public sealed class SvgRenderer
     }
 
     /// <summary>
-    /// Emits a text op, applying any accumulated v2.1.2 snap-shift, updating
-    /// the per-line tracking state, and consulting the font registry to
-    /// pick a CSS family.
+    /// Emits a text op, each character at its position in the PDF, and consults
+    /// the font registry to pick a CSS family.
     /// </summary>
-    private void EmitTextWithSnap(TextOp op, SvgWriter w,
-        Dictionary<string, string> familyByBaseFont,
-        ref double accumulatedShift, ref double prevLineY, ref double prevEndX)
+    private void EmitText(TextOp op, SvgWriter w, Dictionary<string, string> familyByBaseFont)
     {
         if (op.Glyphs.Count == 0) { return; }
 
@@ -1386,18 +1420,37 @@ public sealed class SvgRenderer
         // (like the raster sink), not as a replacement character. Collect those
         // for <path> emission and keep them out of the <text> run. When the font
         // has no outline program, warn once rather than draw a "�".
-        Chuvadi.Pdf.Fonts.Rendering.FontRenderer? glyphRenderer =
-            _glyphRenderers.TryGetValue(op.BaseFont, out Chuvadi.Pdf.Fonts.Rendering.FontRenderer? r) ? r : null;
+        bool hasProgram = op.Font is { IsEmbedded: true } && op.Font.GetGlyphId(0) >= 0;
         List<DisplayListGlyph> outlineGlyphs = new();
+
+        // 3.38.0 (D-1050): when the text element would draw any glyph wrong, the
+        // whole run is drawn by its outlines and the text element is left
+        // transparent, to select and to search. Text that is stroked stays text.
+        CompositeFontGlyphs? embedded = op.Stroke is null && op.Font is not null && _compositeGlyphs.TryGetValue(op.Font.Dictionary, out CompositeFontGlyphs? e) ? e : null;
+        bool asOutlines = embedded is not null && op.Glyphs.Any(embedded.NeedsOutline);
         foreach (DisplayListGlyph g in op.Glyphs)
         {
-            if (g.Unicode.Length == 0)
+            string glyphText = g.Unicode;
+            bool forbidden = false;
+            foreach (char c in glyphText)
             {
-                if (glyphRenderer is not null)
+                forbidden |= SvgWriter.IsForbidden(c);
+            }
+
+            if (forbidden)
+            {
+                glyphText = string.Concat(glyphText.Where(c => !SvgWriter.IsForbidden(c)));
+                (double x, double y) = op.Transform.Apply(g.X, g.Y);
+                _leftOut.Add((x, y, OutlineOfGlyph(op, g) is { IsEmpty: false }));
+            }
+
+            if (glyphText.Length == 0)
+            {
+                if (hasProgram || OutlineOfGlyph(op, g) is not null)
                 {
                     outlineGlyphs.Add(g);
                 }
-                else if (!_unmappedGlyphWarned)
+                else if (!forbidden && !_unmappedGlyphWarned)
                 {
                     _unmappedGlyphWarned = true;
                     Chuvadi.Pdf.Primitives.PdfWorkScope.ReportWarning(new Chuvadi.Pdf.Primitives.PdfWarning(
@@ -1410,7 +1463,6 @@ public sealed class SvgRenderer
                 continue;
             }
 
-            string glyphText = g.Unicode;
             sb.Append(glyphText);
             for (int k = 0; k < glyphText.Length; k++)
             {
@@ -1421,51 +1473,6 @@ public sealed class SvgRenderer
         string text = sb.ToString();
         if (text.Length == 0 && outlineGlyphs.Count == 0) { return; }
 
-        double opOriginX = op.Transform.E;
-        double opLineY = op.Transform.F;
-        bool sameLine = !double.IsNaN(prevLineY)
-            && Math.Abs(opLineY - prevLineY) < SameLineYTolerance;
-
-        if (!sameLine)
-        {
-            accumulatedShift = 0;
-        }
-
-        // v2.1.3 — embedded-font check is needed BEFORE the snap block so the
-        // firstIsSpace shrink can be suppressed in the embedded-font case
-        // (prevEndX is /Widths-derived but visible rendering uses the font's
-        // own hmtx; the two can disagree and shrinking by the /Widths gap
-        // would put the next TextOp on top of the previous one's natural
-        // glyph extent).
-        bool hasEmbeddedFont = HasEmbeddedFont(op.BaseFont, familyByBaseFont);
-
-        double effectiveStartX = opOriginX + accumulatedShift
-            + (op.Glyphs.Count > 0 ? op.Glyphs[0].X : 0);
-
-        if (sameLine && !double.IsNaN(prevEndX))
-        {
-            double gap = effectiveStartX - prevEndX;
-            double minGap = op.FontSize * KerningGapMinFraction;
-            double maxGap = op.FontSize * KerningGapMaxFactor;
-            bool firstIsSpace = op.Glyphs[0].Unicode == " ";
-
-            if (gap >= maxGap)
-            {
-                effectiveStartX -= accumulatedShift;
-                accumulatedShift = 0;
-            }
-            else if (!hasEmbeddedFont && firstIsSpace && gap > minGap)
-            {
-                double shrink = -gap;
-                accumulatedShift += shrink;
-                effectiveStartX += shrink;
-            }
-        }
-
-        AffineMatrix shifted = new(
-            op.Transform.A, op.Transform.B,
-            op.Transform.C, op.Transform.D,
-            op.Transform.E + accumulatedShift, op.Transform.F);
         AffineMatrix localFlip = new(1, 0, 0, -1, 0, 0);
 
         // 3.35.0 (D-384 T1): horizontal scaling (Tz) widens the glyph shapes;
@@ -1480,7 +1487,7 @@ public sealed class SvgRenderer
             }
         }
 
-        AffineMatrix combined = localFlip.Multiply(new AffineMatrix(th, 0, 0, 1, 0, 0)).Multiply(shifted);
+        AffineMatrix combined = localFlip.Multiply(new AffineMatrix(th, 0, 0, 1, 0, 0)).Multiply(op.Transform);
 
         // A negative font size (text flipped vertically through its matrix, as a
         // page pre-flipped to cancel its /Rotate does) cannot be expressed as an
@@ -1497,7 +1504,7 @@ public sealed class SvgRenderer
         }
 
         string transform = combined.ToSvgMatrix();
-        string family = ResolveFamily(op.BaseFont, familyByBaseFont);
+        string family = ResolveFamily(op, familyByBaseFont);
 
         // 3.35.0 (D-384 T2): the stroking render modes outline the glyphs
         // with the op's line attributes, converted from page space to the
@@ -1540,6 +1547,13 @@ public sealed class SvgRenderer
         // wrong), so anchoring the run once and letting the browser advance
         // put text off its real position and out of line with search
         // highlights and selection.
+        string? opacity = textExtra;
+        if (asOutlines)
+        {
+            outlineGlyphs = op.Glyphs.Where(g => !CompositeFontGlyphs.IsAddedSpace(g)).ToList();
+            textExtra = "fill-opacity=\"0\"";
+        }
+
         if (text.Length > 0 && positionable && xPositions.Count == text.Length)
         {
             w.EmitText(text, xPositions, 0, family, emittedFontSize, fill, transform,
@@ -1553,20 +1567,13 @@ public sealed class SvgRenderer
 
         // N-3 (D-495): draw the unmapped glyphs as outline <path>s in the same
         // transformed frame as the text run.
-        if (outlineGlyphs.Count > 0 && glyphRenderer is not null)
+        Func<DisplayListGlyph, Chuvadi.Pdf.Fonts.Rendering.GlyphOutline?> outlineOf =
+            g => asOutlines ? embedded!.Outline(g.GlyphId) : OutlineOfGlyph(op, g);
+        if (outlineGlyphs.Count > 0)
         {
             string glyphFill = fills ? SrgbCss(op.FillColor) : "none";
-            EmitGlyphOutlines(outlineGlyphs, glyphRenderer, combined, th, emittedFontSize, glyphFill, w);
+            EmitGlyphOutlines(outlineGlyphs, outlineOf, combined, th, emittedFontSize, glyphFill, opacity, w);
         }
-
-        double runLength = 0;
-        if (op.Glyphs.Count > 0)
-        {
-            DisplayListGlyph last = op.Glyphs[op.Glyphs.Count - 1];
-            runLength = last.X + last.Advance;
-        }
-        prevEndX = opOriginX + accumulatedShift + runLength;
-        prevLineY = opLineY;
     }
 
     private void EmitImage(ImageOp op, SvgWriter w)
@@ -1679,18 +1686,20 @@ public sealed class SvgRenderer
     /// embedded <c>@font-face</c> family if one was registered for this page
     /// and falling back to a generic CSS family stack otherwise.
     /// </summary>
-    private static string ResolveFamily(string baseFont,
-        Dictionary<string, string> familyByBaseFont)
+    private string ResolveFamily(TextOp op, Dictionary<string, string> familyByBaseFont)
     {
         // Strip subset prefix here too, since op.BaseFont may carry it in
         // some code paths even though DisplayListBuilder strips it.
-        string lookupKey = baseFont;
+        string lookupKey = op.BaseFont;
         int plus = lookupKey.IndexOf('+');
         if (plus >= 0 && plus < lookupKey.Length - 1)
         {
             lookupKey = lookupKey[(plus + 1)..];
         }
-        if (familyByBaseFont.TryGetValue(lookupKey, out string? embedded))
+        // The font's own family; by name for text whose list has no font objects, as
+        // in a pattern cell.
+        if ((op.Font is not null && _familyByFont.TryGetValue(op.Font.Dictionary, out string? embedded))
+            || familyByBaseFont.TryGetValue(lookupKey, out embedded))
         {
             // Compose with generic fallback so missing glyphs (e.g. characters
             // not in the embedded subset's cmap) still render through a system
@@ -1698,25 +1707,6 @@ public sealed class SvgRenderer
             return $"\"{embedded}\", {CssFamilyFor(lookupKey)}";
         }
         return CssFamilyFor(lookupKey);
-    }
-
-    /// <summary>
-    /// Returns true if an embedded <c>@font-face</c> family was registered
-    /// for the given base font on this page. Subset-prefix stripping mirrors
-    /// <see cref="ResolveFamily"/> so the two lookups agree.
-    /// </summary>
-    private static bool HasEmbeddedFont(string baseFont,
-        Dictionary<string, string> familyByBaseFont)
-    {
-        ArgumentNullException.ThrowIfNull(baseFont);
-        ArgumentNullException.ThrowIfNull(familyByBaseFont);
-        string lookupKey = baseFont;
-        int plus = lookupKey.IndexOf('+');
-        if (plus >= 0 && plus < lookupKey.Length - 1)
-        {
-            lookupKey = lookupKey[(plus + 1)..];
-        }
-        return familyByBaseFont.ContainsKey(lookupKey);
     }
 
     private static bool TryGetAxisAlignedRectangle(PathGeometry g,

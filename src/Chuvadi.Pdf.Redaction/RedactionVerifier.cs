@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Fonts;
 using Chuvadi.Pdf.Graphics;
 using Chuvadi.Pdf.Primitives;
 using Chuvadi.Pdf.Rendering.DisplayList;
@@ -100,16 +101,31 @@ public sealed class RedactionSurvivor
 /// <summary>The result of verifying that redaction regions are empty.</summary>
 public sealed class RedactionVerification
 {
-    internal RedactionVerification(IReadOnlyList<RedactionSurvivor> survivors)
+    internal RedactionVerification(IReadOnlyList<RedactionSurvivor> survivors, IReadOnlyList<int>? uncertainPages = null)
     {
         Survivors = survivors;
+        UncertainPages = uncertainPages ?? Array.Empty<int>();
     }
 
     /// <summary>Gets everything still found inside the regions.</summary>
     public IReadOnlyList<RedactionSurvivor> Survivors { get; }
 
-    /// <summary>Gets whether nothing survives inside any region.</summary>
-    public bool IsClean => Survivors.Count == 0;
+    /// <summary>
+    /// Gets the zero-based indices of the pages that cannot be verified (3.38.0):
+    /// the file does not state the widths of some of their text (see
+    /// <see cref="PageRedactionReport.UncertainTextRunsRemoved"/>), so where it is
+    /// drawn depends on the viewer, and it may be inside a region. The text need
+    /// not be among <see cref="Survivors"/>. Text in a form drawn on several pages
+    /// counts for the first. Empty for a file that
+    /// <see cref="Redactor.ApplyWithReport"/> wrote with the same rectangles.
+    /// </summary>
+    public IReadOnlyList<int> UncertainPages { get; }
+
+    /// <summary>
+    /// Gets whether nothing survives inside any region. False, since 3.38.0, also
+    /// when that cannot be told (<see cref="UncertainPages"/>).
+    /// </summary>
+    public bool IsClean => Survivors.Count == 0 && UncertainPages.Count == 0;
 
     /// <summary>Gets the surviving glyph text, concatenated in page and drawing order.</summary>
     public string SurvivingText
@@ -186,12 +202,16 @@ public static class RedactionVerifier
         List<RedactionSurvivor> survivors = new List<RedactionSurvivor>();
         List<int> pages = new List<int>(byPage.Keys);
         pages.Sort();
+        HashSet<int> doubtful = new HashSet<int>();
         foreach (int page in pages)
         {
-            Inspect(document, page, byPage[page], ignoreOverlays: true, survivors);
+            if (Inspect(document, page, byPage[page], ignoreOverlays: true, survivors))
+            {
+                doubtful.Add(page);
+            }
         }
 
-        return new RedactionVerification(survivors);
+        return new RedactionVerification(survivors, FindUncertainPages(document, rectangles, doubtful));
     }
 
     /// <summary>
@@ -248,7 +268,94 @@ public static class RedactionVerifier
         return found;
     }
 
-    private static void Inspect(
+    // 3.38.0 (D-1114): of the pages that show text whose widths the file does not
+    // state, those where such text may be inside a region.
+    private static List<int> FindUncertainPages(
+        PdfDocument document, IReadOnlyList<RedactionRect> rectangles, HashSet<int> doubtful)
+    {
+        if (doubtful.Count == 0)
+        {
+            return new List<int>();
+        }
+
+        List<RedactionRect> onThem = new List<RedactionRect>();
+        foreach (RedactionRect rect in rectangles)
+        {
+            if (doubtful.Contains(rect.PageIndex))
+            {
+                onThem.Add(rect);
+            }
+        }
+
+        try
+        {
+            return Redactor.FindUncertainText(document, onThem);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+        {
+            // It cannot be worked out (a damaged stream, say): none of these pages
+            // can be called clean.
+            List<int> all = new List<int>(doubtful);
+            all.Sort();
+            return all;
+        }
+    }
+
+    // Whether a list shows text whose widths the file does not state.
+    private static bool ShowsDoubtfulText(
+        PageDisplayList list, PdfDocument document, Dictionary<DisplayListFont, WidthDoubt?> doubts, int depth)
+    {
+        foreach (RenderOp op in list)
+        {
+            switch (op)
+            {
+                case TextOp { Font: null } text when text.Glyphs.Count > 0:
+                    return true;
+                case TextOp { Font: DisplayListFont font } text:
+                    if (!doubts.TryGetValue(font, out WidthDoubt? doubt))
+                    {
+                        doubt = WidthDoubt.Of(font.Dictionary, DecoderOf(font, document), document.Objects);
+                        doubts[font] = doubt;
+                    }
+
+                    if (doubt is null)
+                    {
+                        break;
+                    }
+
+                    foreach (DisplayListGlyph glyph in text.Glyphs)
+                    {
+                        if (glyph.CodeLength > 0 && (doubt.Less(glyph.Code) > 0 || doubt.More(glyph.Code) > 0))
+                        {
+                            return true;
+                        }
+                    }
+
+                    break;
+                case TilingPatternOp pattern when depth < 8 && ShowsDoubtfulText(pattern.Cell, document, doubts, depth + 1):
+                case Type3UseOp glyphUse when depth < 8 && ShowsDoubtfulText(glyphUse.Glyph, document, doubts, depth + 1):
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static PdfFont? DecoderOf(DisplayListFont font, PdfDocument document)
+    {
+        try
+        {
+            return PdfFont.FromDictionary(font.Dictionary, document.Objects);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    // Lists what a page paints inside the regions. Returns whether the page shows
+    // text whose widths the file does not state.
+    private static bool Inspect(
         PdfDocument document, int pageIndex, List<RectangleF> regions, bool ignoreOverlays,
         List<RedactionSurvivor> into)
     {
@@ -256,6 +363,7 @@ public static class RedactionVerifier
         PageDisplayList list = DisplayListBuilder.Build(document, pageIndex, OptionalContentVisibility.AllVisible);
         InspectList(list, AffineMatrix.Identity, pageIndex, regions, ignoreOverlays, into, 0);
         InspectAnnotations(document, pageIndex, regions, into);
+        return ShowsDoubtfulText(list, document, new Dictionary<DisplayListFont, WidthDoubt?>(), 0);
     }
 
     private static void InspectList(

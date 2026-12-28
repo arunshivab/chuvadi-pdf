@@ -51,13 +51,28 @@ Adds an anchored text stamp whose template may contain tokens such as `{page}`.
 
 **Returns:** This pipeline, for chaining.
 
+### `AddTextStamp`
+
+```csharp
+StampPipeline AddTextStamp(string template, TextStampOptions options)
+```
+
+Adds an anchored text stamp or page numbers as `options` describes, optionally placed on the page as a viewer shows it (`TextStampOptions.PlaceInDisplaySpace`) (3.38.0, D-1029).
+
+**Parameters**
+
+- `template` — The text template; supports stamp tokens such as `{page}` and `{number}`.
+- `options` — Placement, appearance, numbering and token values.
+
+**Returns:** This pipeline, for chaining.
+
 ### `AddPageNumbers`
 
 ```csharp
 StampPipeline AddPageNumbers(StampNumbering numbering, StampAnchor anchor, double fontSize, ColorF color, double marginX = 24, double marginY = 24, string template = "
 ```
 
-Adds page numbers formatted by `numbering`.
+Adds page numbers formatted by `numbering`, on the unrotated MediaBox. For numbers that stand upright on rotated pages use `AddTextStamp(string, TextStampOptions)` with `TextStampOptions.Numbering` and `TextStampOptions.PlaceInDisplaySpace`.
 
 **Parameters**
 
@@ -77,7 +92,7 @@ Adds page numbers formatted by `numbering`.
 StampPipeline AddTextWatermark(string text, double fontSize, ColorF color, double opacity = 0.12, double rotationDegrees = 45, IEnumerable<int>? pages = null)
 ```
 
-Adds a rotated, semi-transparent text watermark centered on each page.
+Adds a rotated, semi-transparent text watermark centered on each page's unrotated MediaBox. For a watermark that follows the page's rotation use the overload with `placeInDisplaySpace`.
 
 **Parameters**
 
@@ -87,6 +102,26 @@ Adds a rotated, semi-transparent text watermark centered on each page.
 - `opacity` — Constant alpha in the range 0 (transparent) to 1 (opaque).
 - `rotationDegrees` — Counter-clockwise rotation in degrees.
 - `pages` — The zero-based page indices to mark, or null for all pages.
+
+**Returns:** This pipeline, for chaining.
+
+### `AddTextWatermark`
+
+```csharp
+StampPipeline AddTextWatermark(string text, double fontSize, ColorF color, double opacity, double rotationDegrees, IEnumerable<int>? pages, bool placeInDisplaySpace)
+```
+
+Adds a rotated, semi-transparent text watermark centered on each page, optionally on the page as a viewer shows it (3.38.0, D-1036).
+
+**Parameters**
+
+- `text` — The watermark text.
+- `fontSize` — Font size in points.
+- `color` — Text color.
+- `opacity` — Constant alpha in the range 0 (transparent) to 1 (opaque).
+- `rotationDegrees` — Counter-clockwise rotation in degrees.
+- `pages` — The zero-based page indices to mark, or null for all pages.
+- `placeInDisplaySpace` — `true` centers the text on the shown page (the CropBox) and measures `rotationDegrees` from its upright view, after the page's own or inherited `/Rotate`; `false` uses the unrotated MediaBox, as the other overload does.
 
 **Returns:** This pipeline, for chaining.
 

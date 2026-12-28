@@ -420,8 +420,22 @@ public sealed class DisplayListFont
             return null;
         }
 
-        string text = GetPdfFont()?.DecodeCode(code) ?? string.Empty;
-        char ch = text.Length > 0 ? text[0] : (char)code;
+        // 3.38.0 (D-1086): the raster renderer's rule. The encoding of a simple font
+        // names the glyph, and its ToUnicode is used only when the encoding does not;
+        // a code of a composite font has nothing but its text.
+        Chuvadi.Pdf.Fonts.PdfFont? pdfFont = GetPdfFont();
+        char ch = pdfFont?.GetEncodingCharacter(code) ?? '\0';
+        if (ch == '\0')
+        {
+            string text = pdfFont?.DecodeCode(code) ?? string.Empty;
+            if (text.Length == 0 && Subtype == "Type0")
+            {
+                return null;
+            }
+
+            ch = text.Length > 0 ? text[0] : (char)code;
+        }
+
         Chuvadi.Pdf.Graphics.Path path = Standard14Outlines.GetGlyphPath(Substitute, ch);
         return path.IsEmpty ? null : path;
     }

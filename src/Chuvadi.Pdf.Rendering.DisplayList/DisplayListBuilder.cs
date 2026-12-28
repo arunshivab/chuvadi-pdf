@@ -146,8 +146,31 @@ public static class DisplayListBuilder
         return new Builder(document, visibility, annotations).BuildPage(page, flattenTransforms);
     }
 
+    // The page's list for search: as PdfPageExtensions.GetTextRuns builds it,
+    // with each text op carrying the /ActualText it is shown inside, and no spaces
+    // added for gaps.
+    internal static PageDisplayList BuildForSearch(PdfDocument document, int pageIndex)
+    {
+        PdfPage page = document.Pages[pageIndex];
+        Builder builder = new Builder(document, page.OptionalContent, AnnotationMode.View, warnOnGraphicsStateDepth: true)
+        {
+            ForSearch = true,
+        };
+        return builder.BuildPage(page, flattenTransforms: false);
+    }
+
     private sealed class Builder : IContentOperatorSink
     {
+        // The list is for search: its text ops carry their /ActualText, and no
+        // spaces are added between them.
+        internal bool ForSearch { get; init; }
+
+        // One entry per open marked-content sequence, holding the /ActualText
+        // that starts there (null for any other). The outermost one is in
+        // effect, as in text extraction (§14.9.4).
+        private Stack<ActualTextSpan?> _actualTexts = new Stack<ActualTextSpan?>();
+        private ActualTextSpan? _currentActualText;
+
         private readonly PdfDocument _doc;
 
         // 3.37.0 (#61 cp3): the document's CMYK output-intent colour space, so a
@@ -604,6 +627,45 @@ public static class DisplayListBuilder
         // ── IContentOperatorSink — marked content / optional content ──────────
 
         /// <inheritdoc />
+        public void BeginMarkedContent(string tag, string? propertyName, string? inlineActualText)
+        {
+            BeginMarkedContent(tag, propertyName);
+            if (!ForSearch)
+            {
+                return;
+            }
+
+            ActualTextSpan? span = null;
+            if (_currentActualText is null
+                && (inlineActualText ?? NamedActualText(propertyName)) is string text)
+            {
+                span = new ActualTextSpan(text);
+                _currentActualText = span;
+            }
+
+            _actualTexts.Push(span);
+        }
+
+        // The /ActualText of a /Properties entry, or null. A damaged entry has none.
+        private string? NamedActualText(string? propertyName)
+        {
+            try
+            {
+                return propertyName is not null
+                    && ResolvePropertyEntry(propertyName) is PdfPrimitive entry
+                    && _doc.Objects.ResolveAs<PdfDictionary>(entry) is PdfDictionary properties
+                    && properties.TryGetValue(PdfName.Intern("ActualText"), out PdfPrimitive? value)
+                    && _doc.Objects.Resolve(value) is PdfString text
+                    ? text.ToTextString()
+                    : null;
+            }
+            catch (PdfException ex) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(ex))
+            {
+                return null;
+            }
+        }
+
+        /// <inheritdoc />
         public void BeginMarkedContent(string tag, string? propertyName)
         {
             string? layer = (tag == "OC" && propertyName is not null)
@@ -624,6 +686,12 @@ public static class DisplayListBuilder
         /// <inheritdoc />
         public void EndMarkedContent()
         {
+            if (_actualTexts.Count > 0 && _actualTexts.Pop() is ActualTextSpan ended)
+            {
+                ended.IsClosed = true;
+                _currentActualText = null;
+            }
+
             if (_markedContentStack.Count > 0)
             {
                 _markedContentStack.RemoveAt(_markedContentStack.Count - 1);
@@ -1282,6 +1350,7 @@ public static class DisplayListBuilder
 
         private void AddText(TextOp op)
         {
+            op.ActualText = _currentActualText;
             Add(op);
             if (op.RenderingMode >= TextRenderingMode.FillAndClip)
             {
@@ -2448,7 +2517,8 @@ public static class DisplayListBuilder
         /// </summary>
         private DisplayListGlyph? MaybeBuildLeadingSpace(BuilderState s, FontWidths widths)
         {
-            if (!_hasPrevRunOnLine) { return null; }
+            // Search judges the gaps itself, by one rule (SearchPageText).
+            if (ForSearch || !_hasPrevRunOnLine) { return null; }
             // v2.1.2 (issue B): if the previous run on this line ended with
             // a space character, the word boundary is already represented
             // in the extracted text. Inserting another space here produces
@@ -3334,7 +3404,15 @@ public static class DisplayListBuilder
             int[] savedGroupIds = _currentGroupIds;
             bool isGroup = BeginTransparencyGroup(formStream);
             _formDepth++;
+
+            // Marked content begins and ends in one content stream (§14.6.1), so
+            // an unbalanced form cannot end or extend its page's /ActualText.
+            Stack<ActualTextSpan?> savedActualTexts = _actualTexts;
+            ActualTextSpan? savedActualText = _currentActualText;
+            _actualTexts = new Stack<ActualTextSpan?>();
             ContentStreamWalker.Walk(formContent, this);
+            _actualTexts = savedActualTexts;
+            _currentActualText = savedActualText;
             _formDepth--;
             if (isGroup)
             {

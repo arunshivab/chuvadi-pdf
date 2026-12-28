@@ -70,10 +70,42 @@ public sealed class StampPipeline
     public StampPipeline AddTextStamp(string template, StampAnchor anchor, double fontSize, ColorF color, double marginX = 24, double marginY = 24, IEnumerable<int>? pages = null, string? filePath = null, DateTimeOffset? timestamp = null)
     {
         ArgumentNullException.ThrowIfNull(template);
-        return AddAnchoredText(template, anchor, fontSize, color, marginX, marginY, pages, null, filePath, timestamp);
+        return AddAnchoredText(_composer, template, new TextStampOptions
+        {
+            Anchor = anchor,
+            FontSize = fontSize,
+            Color = color,
+            MarginX = marginX,
+            MarginY = marginY,
+            PageIndices = pages is null ? null : new HashSet<int>(pages),
+            FilePath = filePath,
+            Timestamp = timestamp,
+        });
     }
 
-    /// <summary>Adds page numbers formatted by <paramref name="numbering"/>.</summary>
+    /// <summary>
+    /// Adds an anchored text stamp or page numbers as <paramref name="options"/>
+    /// describes, optionally placed on the page as a viewer shows it
+    /// (<see cref="TextStampOptions.PlaceInDisplaySpace"/>) (3.38.0, D-1029).
+    /// </summary>
+    /// <param name="template">The text template; supports stamp tokens such as <c>{page}</c> and <c>{number}</c>.</param>
+    /// <param name="options">Placement, appearance, numbering and token values.</param>
+    /// <returns>This pipeline, for chaining.</returns>
+    public StampPipeline AddTextStamp(string template, TextStampOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        ArgumentNullException.ThrowIfNull(options);
+        MarkTextComposer composer = options.FontData is null ? _composer : new MarkTextComposer(options.FontData);
+        return AddAnchoredText(composer, template, options);
+    }
+
+    /// <summary>
+    /// Adds page numbers formatted by <paramref name="numbering"/>, on the unrotated
+    /// MediaBox. For numbers that stand upright on rotated pages use
+    /// <see cref="AddTextStamp(string, TextStampOptions)"/> with
+    /// <see cref="TextStampOptions.Numbering"/> and
+    /// <see cref="TextStampOptions.PlaceInDisplaySpace"/>.
+    /// </summary>
     /// <param name="numbering">The numbering scheme (start value, padding, format, first-page mode).</param>
     /// <param name="anchor">Where on the page the number sits.</param>
     /// <param name="fontSize">Font size in points.</param>
@@ -86,10 +118,22 @@ public sealed class StampPipeline
     {
         ArgumentNullException.ThrowIfNull(numbering);
         ArgumentNullException.ThrowIfNull(template);
-        return AddAnchoredText(template, anchor, fontSize, color, marginX, marginY, null, numbering, null, null);
+        return AddAnchoredText(_composer, template, new TextStampOptions
+        {
+            Anchor = anchor,
+            FontSize = fontSize,
+            Color = color,
+            MarginX = marginX,
+            MarginY = marginY,
+            Numbering = numbering,
+        });
     }
 
-    /// <summary>Adds a rotated, semi-transparent text watermark centered on each page.</summary>
+    /// <summary>
+    /// Adds a rotated, semi-transparent text watermark centered on each page's
+    /// unrotated MediaBox. For a watermark that follows the page's rotation use the
+    /// overload with <c>placeInDisplaySpace</c>.
+    /// </summary>
     /// <param name="text">The watermark text.</param>
     /// <param name="fontSize">Font size in points.</param>
     /// <param name="color">Text color.</param>
@@ -98,6 +142,26 @@ public sealed class StampPipeline
     /// <param name="pages">The zero-based page indices to mark, or null for all pages.</param>
     /// <returns>This pipeline, for chaining.</returns>
     public StampPipeline AddTextWatermark(string text, double fontSize, ColorF color, double opacity = 0.12, double rotationDegrees = 45, IEnumerable<int>? pages = null)
+        => AddTextWatermark(text, fontSize, color, opacity, rotationDegrees, pages, placeInDisplaySpace: false);
+
+    /// <summary>
+    /// Adds a rotated, semi-transparent text watermark centered on each page,
+    /// optionally on the page as a viewer shows it (3.38.0, D-1036).
+    /// </summary>
+    /// <param name="text">The watermark text.</param>
+    /// <param name="fontSize">Font size in points.</param>
+    /// <param name="color">Text color.</param>
+    /// <param name="opacity">Constant alpha in the range 0 (transparent) to 1 (opaque).</param>
+    /// <param name="rotationDegrees">Counter-clockwise rotation in degrees.</param>
+    /// <param name="pages">The zero-based page indices to mark, or null for all pages.</param>
+    /// <param name="placeInDisplaySpace">
+    /// <see langword="true"/> centers the text on the shown page (the CropBox) and
+    /// measures <paramref name="rotationDegrees"/> from its upright view, after the
+    /// page's own or inherited <c>/Rotate</c>; <see langword="false"/> uses the
+    /// unrotated MediaBox, as the other overload does.
+    /// </param>
+    /// <returns>This pipeline, for chaining.</returns>
+    public StampPipeline AddTextWatermark(string text, double fontSize, ColorF color, double opacity, double rotationDegrees, IEnumerable<int>? pages, bool placeInDisplaySpace)
     {
         ArgumentNullException.ThrowIfNull(text);
         if (text.Length == 0)
@@ -127,13 +191,18 @@ public sealed class StampPipeline
                 continue;
             }
 
-            PdfPage page = _document.Pages[i];
-            double cx = page.MediaBox.X1 + (page.MediaBox.Width / 2.0);
-            double cy = page.MediaBox.Y1 + (page.MediaBox.Height / 2.0);
+            (PdfRectangle box, Transform? toUser) = AnchorPlacement.Frame(_document.Pages[i], placeInDisplaySpace);
+            double cx = box.X1 + (box.Width / 2.0);
+            double cy = box.Y1 + (box.Height / 2.0);
             double originX = cx - (width / 2.0 * cos);
             double originY = cy - (width / 2.0 * sin);
 
             Transform placement = new Transform(cos, sin, -sin, cos, originX, originY);
+            if (toUser is Transform displayToUser)
+            {
+                placement = placement.Multiply(displayToUser);
+            }
+
             EmitMark(_composer, i, text, placement, fontSize, color, gsName);
         }
 
@@ -213,14 +282,9 @@ public sealed class StampPipeline
         _writer.Write(output, encryption, preserveEncryption);
     }
 
-    private StampPipeline AddAnchoredText(string template, StampAnchor anchor, double fontSize, ColorF color, double marginX, double marginY, IEnumerable<int>? pages, StampNumbering? numbering, string? filePath, DateTimeOffset? timestamp)
+    private StampPipeline AddAnchoredText(MarkTextComposer composer, string template, TextStampOptions options)
     {
-        return AddAnchoredText(_composer, template, anchor, fontSize, color, marginX, marginY, pages, numbering, filePath, timestamp);
-    }
-
-    private StampPipeline AddAnchoredText(MarkTextComposer composer, string template, StampAnchor anchor, double fontSize, ColorF color, double marginX, double marginY, IEnumerable<int>? pages, StampNumbering? numbering, string? filePath, DateTimeOffset? timestamp)
-    {
-        HashSet<int>? targets = pages is null ? null : new HashSet<int>(pages);
+        HashSet<int>? targets = options.PageIndices is null ? null : new HashSet<int>(options.PageIndices);
         int total = _document.PageCount;
         for (int i = 0; i < total; i++)
         {
@@ -230,30 +294,27 @@ public sealed class StampPipeline
             }
 
             string? number = null;
-            if (numbering is not null)
+            if (options.Numbering is StampNumbering numbering)
             {
-                int? value = numbering.ResolveValue(i);
-                if (value is null)
+                if (numbering.ResolveValue(i) is not int value)
                 {
                     continue;
                 }
 
-                number = numbering.Format(value.Value);
+                number = numbering.Format(value);
             }
 
-            StampContext context = numbering is null
-                ? new StampContext(i + 1, total, filePath, timestamp)
-                : new StampContext(i + 1, total, filePath, timestamp, number);
+            StampContext context = new StampContext(i + 1, total, options.FilePath, options.Timestamp, number);
             string text = StampTokens.Resolve(template, context);
             if (text.Length == 0)
             {
                 continue;
             }
 
-            PdfPage page = _document.Pages[i];
-            double textWidth = composer.Measure(text, fontSize);
-            Transform placement = AnchorPlacement.ComputePlacement(anchor, page.MediaBox, textWidth, fontSize, marginX, marginY);
-            EmitMark(composer, i, text, placement, fontSize, color, null);
+            double textWidth = composer.Measure(text, options.FontSize);
+            Transform placement = AnchorPlacement.ComputePlacement(
+                options.Anchor, _document.Pages[i], options.PlaceInDisplaySpace, textWidth, options.FontSize, options.MarginX, options.MarginY);
+            EmitMark(composer, i, text, placement, options.FontSize, options.Color, null);
         }
 
         return this;
@@ -296,24 +357,34 @@ public sealed class StampPipeline
     private void AddBand(MarkTextComposer composer, BandText band, HeaderFooterOptions options, bool top)
     {
         double marginY = top ? Math.Abs(options.HeaderBaselineOffset) : options.FooterBaselineOffset;
-        StampAnchor left = top ? StampAnchor.TopLeft : StampAnchor.BottomLeft;
-        StampAnchor center = top ? StampAnchor.TopCenter : StampAnchor.BottomCenter;
-        StampAnchor right = top ? StampAnchor.TopRight : StampAnchor.BottomRight;
+        AddSegment(composer, band.Left, top ? StampAnchor.TopLeft : StampAnchor.BottomLeft, marginY, options);
+        AddSegment(composer, band.Center, top ? StampAnchor.TopCenter : StampAnchor.BottomCenter, marginY, options);
+        AddSegment(composer, band.Right, top ? StampAnchor.TopRight : StampAnchor.BottomRight, marginY, options);
+    }
 
-        if (!string.IsNullOrEmpty(band.Left))
+    private void AddSegment(MarkTextComposer composer, string? template, StampAnchor anchor, double marginY, HeaderFooterOptions options)
+    {
+        if (string.IsNullOrEmpty(template))
         {
-            AddAnchoredText(composer, band.Left, left, options.FontSize, options.Color, options.MarginX, marginY, options.PageIndices, null, options.FilePath, options.Timestamp);
+            return;
         }
 
-        if (!string.IsNullOrEmpty(band.Center))
+        AddAnchoredText(composer, template, new TextStampOptions
         {
-            AddAnchoredText(composer, band.Center, center, options.FontSize, options.Color, options.MarginX, marginY, options.PageIndices, null, options.FilePath, options.Timestamp);
-        }
+            Anchor = anchor,
+            FontSize = options.FontSize,
+            Color = options.Color,
+            MarginX = options.MarginX,
+            MarginY = marginY,
+            PageIndices = options.PageIndices is null ? null : new HashSet<int>(options.PageIndices),
 
-        if (!string.IsNullOrEmpty(band.Right))
-        {
-            AddAnchoredText(composer, band.Right, right, options.FontSize, options.Color, options.MarginX, marginY, options.PageIndices, null, options.FilePath, options.Timestamp);
-        }
+            // A page the numbering skips loses only the segments that show the
+            // number, as in HeaderFooter.Apply (3.38.0, D-1029).
+            Numbering = StampTokens.UsesNumber(template) ? options.Numbering : null,
+            PlaceInDisplaySpace = options.PlaceInDisplaySpace,
+            FilePath = options.FilePath,
+            Timestamp = options.Timestamp,
+        });
     }
 
     private void AssignOutlineIds(IReadOnlyList<OutlineEntry> entries, List<OutlineNode> siblings)

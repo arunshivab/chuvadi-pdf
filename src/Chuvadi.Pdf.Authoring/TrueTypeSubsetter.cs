@@ -23,8 +23,18 @@ internal static class TrueTypeSubsetter
     /// Returns a subset of <paramref name="font"/> retaining
     /// <paramref name="usedGlyphs"/> (plus glyph 0 and any composite components).
     /// </summary>
-    public static byte[] Subset(byte[] font, IReadOnlyCollection<int> usedGlyphs)
+    public static byte[] Subset(byte[] font, IReadOnlyCollection<int> usedGlyphs) =>
+        Subset(font, usedGlyphs, Array.Empty<ExtraGlyph>(), out _);
+
+    /// <summary>
+    /// As the two-argument overload, with <paramref name="extra"/> glyphs added
+    /// at the end, each a composite of glyphs in <paramref name="usedGlyphs"/>;
+    /// the first gets the id <paramref name="firstExtra"/>.
+    /// </summary>
+    internal static byte[] Subset(
+        byte[] font, IReadOnlyCollection<int> usedGlyphs, IReadOnlyList<ExtraGlyph> extra, out int firstExtra)
     {
+        firstExtra = 0;
         ArgumentNullException.ThrowIfNull(font);
         ArgumentNullException.ThrowIfNull(usedGlyphs);
 
@@ -54,14 +64,19 @@ internal static class TrueTypeSubsetter
             }
         }
 
-        int newNumGlyphs = maxGid + 1;
+        firstExtra = maxGid + 1;
+        int newNumGlyphs = firstExtra + extra.Count;
+        int origNumHMetrics = ReadU16(font, hheaEntry.Offset + 34);
+        byte[] newHmtx = RebuildHmtx(font, hmtxEntry.Offset, origNumHMetrics, firstExtra, newNumGlyphs);
+        byte[] newMaxp = Slice(font, maxpEntry);
+        WriteU16(newMaxp, 4, newNumGlyphs);
 
         // Rebuild glyf + loca (long format) for glyphs 0..maxGid.
         byte[] newGlyf;
         int[] newLoca = new int[newNumGlyphs + 1];
         using (System.IO.MemoryStream glyfOut = new System.IO.MemoryStream())
         {
-            for (int gid = 0; gid < newNumGlyphs; gid++)
+            for (int gid = 0; gid < firstExtra; gid++)
             {
                 newLoca[gid] = (int)glyfOut.Length;
                 if (keep.Contains(gid))
@@ -79,24 +94,25 @@ internal static class TrueTypeSubsetter
                 }
             }
 
+            for (int i = 0; i < extra.Count; i++)
+            {
+                newLoca[firstExtra + i] = (int)glyfOut.Length;
+                byte[] composite = Composite(font, glyfEntry.Offset, loca, extra[i], newHmtx, newMaxp, out int left);
+                glyfOut.Write(composite);
+                WriteU16(newHmtx, (firstExtra + i) * 4, Math.Clamp(extra[i].Advance, 0, 0xFFFF));
+                WriteU16(newHmtx, ((firstExtra + i) * 4) + 2, left);
+            }
+
             newLoca[newNumGlyphs] = (int)glyfOut.Length;
             newGlyf = glyfOut.ToArray();
         }
 
         byte[] newLocaBytes = WriteLongLoca(newLoca);
 
-        // hmtx: emit a full long-form table (advance + lsb) for 0..maxGid.
-        int origNumHMetrics = ReadU16(font, hheaEntry.Offset + 34);
-        byte[] newHmtx = RebuildHmtx(font, hmtxEntry.Offset, origNumHMetrics, newNumGlyphs);
-
-        // Copy + patch head (indexToLocFormat = long), maxp (numGlyphs),
-        // hhea (numberOfHMetrics).
+        // Copy + patch head (indexToLocFormat = long) and hhea (numberOfHMetrics).
         byte[] newHead = Slice(font, headEntry);
         WriteU16(newHead, 50, 1);
         WriteU32(newHead, 8, 0); // checkSumAdjustment recomputed after assembly
-
-        byte[] newMaxp = Slice(font, maxpEntry);
-        WriteU16(newMaxp, 4, newNumGlyphs);
 
         byte[] newHhea = Slice(font, hheaEntry);
         WriteU16(newHhea, 34, newNumGlyphs);
@@ -120,6 +136,115 @@ internal static class TrueTypeSubsetter
         }
 
         return Assemble(tables);
+    }
+
+    // ── Extra glyphs ──────────────────────────────────────────────────────
+
+    // A glyf entry that draws the parts at their offsets, and its left side
+    // bearing. Raises the limits in maxp when the composite is larger than any
+    // glyph of the font.
+    private static byte[] Composite(
+        byte[] font, int glyfBase, int[] loca, ExtraGlyph extra, byte[] hmtx, byte[] maxp, out int left)
+    {
+        const int ArgsAreWords = 0x0001;
+        const int ArgsAreOffsets = 0x0002;
+        const int MoreComponents = 0x0020;
+
+        using System.IO.MemoryStream parts = new System.IO.MemoryStream();
+        byte[] entry = new byte[8];
+        int count = 0;
+        int points = 0;
+        int contours = 0;
+        int depth = 0;
+        (int X1, int Y1, int X2, int Y2) box = (int.MaxValue, int.MaxValue, int.MinValue, int.MinValue);
+        foreach (ExtraGlyphPart part in extra.Parts)
+        {
+            if (part.Glyph >= loca.Length - 1 || loca[part.Glyph + 1] - loca[part.Glyph] < 10)
+            {
+                continue; // nothing to draw
+            }
+
+            if (count++ > 0)
+            {
+                WriteU16(entry, 0, ArgsAreWords | ArgsAreOffsets | MoreComponents);
+                parts.Write(entry);
+            }
+
+            // Drawn by itself, a glyph starts at its left side bearing.
+            int glyph = glyfBase + loca[part.Glyph];
+            int xMin = (short)ReadU16(font, glyph + 2);
+            int x = part.X + (short)ReadU16(hmtx, (part.Glyph * 4) + 2) - xMin;
+            WriteU16(entry, 2, part.Glyph);
+            WriteU16(entry, 4, x);
+            WriteU16(entry, 6, part.Y);
+            box = (Math.Min(box.X1, x + xMin), Math.Min(box.Y1, part.Y + (short)ReadU16(font, glyph + 4)),
+                Math.Max(box.X2, x + (short)ReadU16(font, glyph + 6)), Math.Max(box.Y2, part.Y + (short)ReadU16(font, glyph + 8)));
+            (int partPoints, int partContours, int partDepth) = Size(font, glyfBase, loca, part.Glyph, 0);
+            points += partPoints;
+            contours += partContours;
+            depth = Math.Max(depth, partDepth + 1);
+        }
+
+        left = 0;
+        if (count == 0)
+        {
+            return Array.Empty<byte>();
+        }
+
+        WriteU16(entry, 0, ArgsAreWords | ArgsAreOffsets);
+        parts.Write(entry);
+        left = box.X1;
+
+        byte[] header = new byte[10];
+        WriteU16(header, 0, 0xFFFF);
+        WriteU16(header, 2, box.X1);
+        WriteU16(header, 4, box.Y1);
+        WriteU16(header, 6, box.X2);
+        WriteU16(header, 8, box.Y2);
+
+        // maxp 1.0: maxCompositePoints, maxCompositeContours, maxComponentElements, maxComponentDepth.
+        if (maxp.Length >= 32)
+        {
+            RaiseU16(maxp, 10, points);
+            RaiseU16(maxp, 12, contours);
+            RaiseU16(maxp, 28, count);
+            RaiseU16(maxp, 30, depth);
+        }
+
+        return [.. header, .. parts.ToArray()];
+    }
+
+    // The points and contours a glyph draws, and how deep its composites nest.
+    private static (int Points, int Contours, int Depth) Size(byte[] font, int glyfBase, int[] loca, int gid, int level)
+    {
+        if (gid >= loca.Length - 1 || loca[gid + 1] - loca[gid] < 10 || level > 16)
+        {
+            return (0, 0, 0);
+        }
+
+        int start = glyfBase + loca[gid];
+        int contours = (short)ReadU16(font, start);
+        if (contours >= 0)
+        {
+            return (contours == 0 ? 0 : ReadU16(font, start + 10 + ((contours - 1) * 2)) + 1, contours, 0);
+        }
+
+        (int Points, int Contours, int Depth) total = (0, 0, 0);
+        foreach (int component in Components(font, start))
+        {
+            (int points, int inner, int depth) = Size(font, glyfBase, loca, component, level + 1);
+            total = (total.Points + points, total.Contours + inner, Math.Max(total.Depth, depth + 1));
+        }
+
+        return total;
+    }
+
+    private static void RaiseU16(byte[] table, int offset, int value)
+    {
+        if (value > ReadU16(table, offset))
+        {
+            WriteU16(table, offset, Math.Min(value, 0xFFFF));
+        }
     }
 
     // ── Glyph closure ─────────────────────────────────────────────────────
@@ -155,36 +280,11 @@ internal static class TrueTypeSubsetter
                 continue; // simple glyph — no components
             }
 
-            // Composite: walk components, collecting referenced glyph ids.
-            int p = start + 10;
-            while (true)
+            foreach (int component in Components(font, start))
             {
-                int flags = ReadU16(font, p);
-                int component = ReadU16(font, p + 2);
-                p += 4;
-
                 if (component < numGlyphs && keep.Add(component))
                 {
                     work.Enqueue(component);
-                }
-
-                p += (flags & 0x0001) != 0 ? 4 : 2;        // ARG_1_AND_2_ARE_WORDS
-                if ((flags & 0x0008) != 0)
-                {
-                    p += 2;                                 // WE_HAVE_A_SCALE
-                }
-                else if ((flags & 0x0040) != 0)
-                {
-                    p += 4;                                 // X_AND_Y_SCALE
-                }
-                else if ((flags & 0x0080) != 0)
-                {
-                    p += 8;                                 // 2x2 transform
-                }
-
-                if ((flags & 0x0020) == 0)
-                {
-                    break;                                  // no MORE_COMPONENTS
                 }
             }
         }
@@ -192,11 +292,43 @@ internal static class TrueTypeSubsetter
         return keep;
     }
 
+    // The glyph ids a composite glyph refers to; start is its glyf entry.
+    private static List<int> Components(byte[] font, int start)
+    {
+        List<int> components = new List<int>();
+        int p = start + 10;
+        while (true)
+        {
+            int flags = ReadU16(font, p);
+            components.Add(ReadU16(font, p + 2));
+            p += 4;
+
+            p += (flags & 0x0001) != 0 ? 4 : 2;        // ARG_1_AND_2_ARE_WORDS
+            if ((flags & 0x0008) != 0)
+            {
+                p += 2;                                 // WE_HAVE_A_SCALE
+            }
+            else if ((flags & 0x0040) != 0)
+            {
+                p += 4;                                 // X_AND_Y_SCALE
+            }
+            else if ((flags & 0x0080) != 0)
+            {
+                p += 8;                                 // 2x2 transform
+            }
+
+            if ((flags & 0x0020) == 0)
+            {
+                return components;                      // no MORE_COMPONENTS
+            }
+        }
+    }
+
     // ── Table I/O ─────────────────────────────────────────────────────────
 
-    private static byte[] RebuildHmtx(byte[] font, int hmtxOffset, int origNumHMetrics, int count)
+    private static byte[] RebuildHmtx(byte[] font, int hmtxOffset, int origNumHMetrics, int count, int room)
     {
-        byte[] result = new byte[count * 4];
+        byte[] result = new byte[room * 4];
         int lastAdvance = origNumHMetrics > 0 ? ReadU16(font, hmtxOffset) : 0;
         for (int gid = 0; gid < count; gid++)
         {

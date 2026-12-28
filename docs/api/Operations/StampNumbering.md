@@ -2,7 +2,7 @@
 
 **Class** in `Chuvadi.Pdf.Operations` (Operations)
 
-Describes a running numbering sequence for the `{number}` stamp token: a free prefix and suffix, a start value, an optional zero-pad width, a `NumberingFormat` style, and first-page handling. Used with the `TextStamper` numbering overload to produce Bates-style labels such as `BATES-000123` in a single stamp pass.
+Describes a running numbering sequence for the `{number}` stamp token: a free prefix and suffix, a start value, an optional zero-pad width, a `NumberingFormat` style, and first-page handling. Used with `TextStampOptions.Numbering`, `HeaderFooterOptions.Numbering`, `StampPipeline.AddPageNumbers` and the `TextStamper` numbering overload to produce page numbers from any start value, or Bates-style labels such as `BATES-000123`, in a single stamp pass.
 
 ```csharp
 public sealed class StampNumbering

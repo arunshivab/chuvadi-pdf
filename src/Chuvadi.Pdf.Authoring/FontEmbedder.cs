@@ -9,6 +9,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Text;
 using Chuvadi.Pdf.Fonts.Rendering;
 using Chuvadi.Pdf.Objects;
@@ -95,6 +96,35 @@ public static class FontEmbedder
             extraGlyphs);
     }
 
+    /// <summary>
+    /// As the public overload, with extra codes: each is a CID at or above the
+    /// face's glyph count with its own ToUnicode entry, so a glyph can stand for
+    /// different text in different places, and several glyphs for one text.
+    /// </summary>
+    internal static EmbeddedFontObjects Build(
+        FontFace face,
+        IReadOnlyCollection<int> usedCodepoints,
+        IReadOnlyDictionary<int, string> glyphText,
+        string baseFont,
+        Func<PdfObjectId> allocateId,
+        IReadOnlyCollection<int> extraGlyphs,
+        IReadOnlyDictionary<int, ExtraGlyph> extraCodes)
+        => BuildCore(
+            face.FontProgram,
+            face.IsCff,
+            face.GetGlyphIndex,
+            face.GetAdvanceWidth,
+            face.UnitsPerEm,
+            usedCodepoints,
+            glyphText,
+            baseFont,
+            allocateId,
+            extraGlyphs,
+            extraCodes);
+
+    /// <summary>The number of glyphs in the face; codes from here up are free.</summary>
+    internal static int GlyphCount(FontFace face) => GlyphCount(face.FontProgram);
+
     internal static EmbeddedFontObjects BuildCore(
         byte[] program,
         bool isCff,
@@ -105,7 +135,8 @@ public static class FontEmbedder
         IReadOnlyDictionary<int, string>? glyphText,
         string baseFont,
         Func<PdfObjectId> allocateId,
-        IReadOnlyCollection<int>? extraGlyphs)
+        IReadOnlyCollection<int>? extraGlyphs,
+        IReadOnlyDictionary<int, ExtraGlyph>? extraCodes = null)
     {
         double scale = 1000.0 / unitsPerEm;
         int glyphCount = GlyphCount(program);
@@ -164,6 +195,21 @@ public static class FontEmbedder
             usedGlyphs.Add(gid);
         }
 
+        // Extra codes: their glyphs join the subset, and each code gets its own
+        // width and text (an empty text is written too, or readers would show the
+        // code itself).
+        SortedDictionary<int, ExtraGlyph> extras = new SortedDictionary<int, ExtraGlyph>();
+        if (extraCodes is not null)
+        {
+            foreach (KeyValuePair<int, ExtraGlyph> pair in extraCodes)
+            {
+                extras.Add(pair.Key, pair.Value);
+                usedGlyphs.UnionWith(pair.Value.Parts.Select(part => part.Glyph));
+                widthByGid[pair.Key] = (int)Math.Round(pair.Value.Advance * scale);
+                textByGid[pair.Key] = pair.Value.Text;
+            }
+        }
+
         List<PdfIndirectObject> objects = new List<PdfIndirectObject>();
 
         // The font program: subset TrueType uncompressed (as before), or the
@@ -171,17 +217,18 @@ public static class FontEmbedder
         PdfObjectId fontFileId = allocateId();
         PdfDictionary fontFileDict = new PdfDictionary();
         byte[] fontFile;
+        int firstExtra = 0;
         if (isCff)
         {
             byte[] cff = CffSubsetter.FindCffTable(program)
                 ?? throw new InvalidDataException("The font has no CFF table.");
-            fontFile = Deflate(CffSubsetter.Subset(cff, usedGlyphs));
+            fontFile = Deflate(CffSubsetter.Subset(cff, usedGlyphs, extras, unitsPerEm));
             fontFileDict.Set(PdfName.Intern("Subtype"), PdfName.Intern("CIDFontType0C"));
             fontFileDict.Set(PdfName.Intern("Filter"), PdfName.Intern("FlateDecode"));
         }
         else
         {
-            fontFile = TrueTypeSubsetter.Subset(program, usedGlyphs);
+            fontFile = TrueTypeSubsetter.Subset(program, usedGlyphs, extras.Values.ToList(), out firstExtra);
             fontFileDict.Set(PdfName.Intern("Length1"), fontFile.Length);
         }
 
@@ -208,6 +255,26 @@ public static class FontEmbedder
         descriptor.Set(PdfName.Intern(isCff ? "FontFile3" : "FontFile2"), new PdfReference(fontFileId));
         objects.Add(new PdfIndirectObject(descriptorId, descriptor));
 
+        // Extra codes need a CIDToGIDMap stream: two bytes for each CID up to the
+        // last extra one (§9.7.4.2), zero for those not used.
+        PdfObjectId? mapId = null;
+        if (!isCff && extras.Count > 0)
+        {
+            byte[] map = new byte[2 * (extras.Keys.Last() + 1)];
+            int next = firstExtra;
+            foreach (int cid in widthByGid.Keys)
+            {
+                int gid = extras.ContainsKey(cid) ? next++ : cid;
+                map[2 * cid] = (byte)(gid >> 8);
+                map[(2 * cid) + 1] = (byte)gid;
+            }
+
+            mapId = allocateId();
+            PdfDictionary mapDict = new PdfDictionary();
+            mapDict.Set(PdfName.Intern("Filter"), PdfName.Intern("FlateDecode"));
+            objects.Add(new PdfIndirectObject(mapId.Value, new PdfStream(mapDict, Deflate(map))));
+        }
+
         // Descendant CIDFont. A CIDFontType0 has no CIDToGIDMap: the subset
         // CFF's identity charset makes CID n glyph n.
         PdfObjectId cidFontId = allocateId();
@@ -223,7 +290,9 @@ public static class FontEmbedder
         cidFont.Set(PdfName.Intern("FontDescriptor"), new PdfReference(descriptorId));
         if (!isCff)
         {
-            cidFont.Set(PdfName.Intern("CIDToGIDMap"), PdfName.Intern("Identity"));
+            cidFont.Set(
+                PdfName.Intern("CIDToGIDMap"),
+                mapId is PdfObjectId id ? new PdfReference(id) : PdfName.Intern("Identity"));
         }
 
         cidFont.Set(PdfName.Intern("DW"), 1000);

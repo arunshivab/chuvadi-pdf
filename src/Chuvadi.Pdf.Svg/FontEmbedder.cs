@@ -38,6 +38,7 @@ using Chuvadi.Pdf.Fonts;
 using Chuvadi.Pdf.Fonts.Rendering;
 using Chuvadi.Pdf.Objects;
 using Chuvadi.Pdf.Primitives;
+using Chuvadi.Pdf.Rendering.DisplayList;
 
 namespace Chuvadi.Pdf.Svg;
 
@@ -55,8 +56,8 @@ namespace Chuvadi.Pdf.Svg;
 /// PDF 32000-1 §9.9 defines three embedded-font-program streams:
 /// </para>
 /// <list type="bullet">
-///   <item><c>/FontFile</c> — Type 1 (PostScript). Not supported by browsers
-///   directly; would require conversion. We skip this for now.</item>
+///   <item><c>/FontFile</c> — Type 1 (PostScript). Browsers cannot read it, so
+///   its glyphs are written into an OpenType font (3.38.0).</item>
 ///   <item><c>/FontFile2</c> — TrueType. Browsers consume this directly with
 ///   <c>format("truetype")</c>. The v2.1.5 cmap remap path runs here.</item>
 ///   <item><c>/FontFile3</c> — CFF (Compact Font Format) or OpenType. The
@@ -121,6 +122,62 @@ internal static class FontEmbedder
     }
 
     /// <summary>
+    /// The glyphs of an embedded font: for a Type 0 font with a ToUnicode CMap and for a
+    /// Type 1 font, mapped as <see cref="TryEmbed"/> maps them; for any other simple font,
+    /// as the raster renderer picks them, next to what a browser finds in
+    /// <paramref name="embedded"/>, the program the SVG has. Null for any other font.
+    /// </summary>
+    internal static CompositeFontGlyphs? TryGetGlyphs(PdfDictionary fontDict, PdfFont? pdfFont, IPdfObjectResolver resolver, byte[]? embedded)
+    {
+        PdfDictionary? descendant = ResolveDescendant(fontDict, resolver);
+        if (descendant is null && TryConvertType1(fontDict, pdfFont, resolver) is (Type1Converter type1, Dictionary<int, int> type1Cmap))
+        {
+            return new CompositeFontGlyphs(type1.GetGlyphOutline, type1.GlyphByCode, type1Cmap);
+        }
+
+        if (descendant is null && pdfFont is not null)
+        {
+            return TryGetSimpleGlyphs(fontDict, pdfFont, resolver, embedded);
+        }
+
+        if (descendant is null || pdfFont?.ToUnicodeMap is not { Count: > 0 } toUnicode
+            || ResolveFontDescriptor(fontDict, descendant, resolver) is not PdfDictionary descriptor)
+        {
+            return null;
+        }
+
+        try
+        {
+            if (descriptor.TryGetValue(PdfName.Intern("FontFile2"), out PdfPrimitive? trueType)
+                && resolver.Resolve(trueType) is PdfStream)
+            {
+                if (TryGetSfntProgram(fontDict, resolver) is not byte[] program)
+                {
+                    return null;
+                }
+
+                IReadOnlyDictionary<int, int>? map = ParseCidToGidMap(descendant, resolver);
+                return new CompositeFontGlyphs(new FontRenderer(program).GetGlyphOutline, map, BuildUnicodeToGid(toUnicode, map));
+            }
+
+            if (descriptor.TryGetValue(PdfName.Intern("FontFile3"), out PdfPrimitive? cff)
+                && resolver.Resolve(cff) is PdfStream stream
+                && stream.Dictionary.Subtype?.Value == "CIDFontType0C")
+            {
+                CffLoader loader = new CffLoader(StreamDecoder.Decode(stream));
+                IReadOnlyDictionary<int, int>? map = loader.CidToGid.Count > 0 ? loader.CidToGid : ParseCidToGidMap(descendant, resolver);
+                return new CompositeFontGlyphs(loader.GetGlyphOutline, map, BuildUnicodeToGid(toUnicode, map));
+            }
+        }
+        catch (Exception ex) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(ex))
+        {
+            // A program that cannot be read is left to the text elements.
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// Attempts to extract <paramref name="fontDict"/>'s embedded font program
     /// and register it as a CSS <c>@font-face</c> rule on
     /// <paramref name="writer"/>. Returns the assigned unique CSS family name
@@ -135,7 +192,7 @@ internal static class FontEmbedder
     /// <param name="writer">The SVG writer to register the @font-face on.</param>
     /// <param name="resolver">Resolver for indirect object references.</param>
     /// <param name="emittedFamilies">
-    /// A cache of family names already registered on this writer. Used to
+    /// The families already registered on this writer, with their programs. Used to
     /// avoid emitting duplicate <c>@font-face</c> rules when the same font
     /// program is referenced multiple times.
     /// </param>
@@ -152,7 +209,7 @@ internal static class FontEmbedder
         string baseFont,
         SvgWriter writer,
         IPdfObjectResolver resolver,
-        HashSet<string> emittedFamilies,
+        Dictionary<string, byte[]> emittedFamilies,
         PdfFont? pdfFont = null)
     {
         ArgumentNullException.ThrowIfNull(fontDict);
@@ -165,9 +222,29 @@ internal static class FontEmbedder
         PdfDictionary? descriptor = ResolveFontDescriptor(fontDict, descendant, resolver);
         if (descriptor is null) { return null; }
 
+        // 3.38.0 (D-1074): a Type 1 program (FontFile) is not a font a browser can
+        // read; its glyphs are written into an OpenType font.
+        if (descendant is null && TryConvertType1(fontDict, pdfFont, resolver) is (Type1Converter type1, Dictionary<int, int> type1Cmap))
+        {
+            if (type1Cmap.Count == 0)
+            {
+                return null;    // no character finds a glyph: all are drawn by their outlines
+            }
+
+            FontStyle style = TextStyle(baseFont, descriptor, resolver);
+            try
+            {
+                return Register(
+                    type1.ToOpenType(type1Cmap, ResolveFontName(descriptor), style.IsBold, style.IsItalic),
+                    "opentype", baseFont, writer, emittedFamilies);
+            }
+            catch (FontRenderingException)
+            {
+                return null;
+            }
+        }
+
         // Prefer FontFile2 (TrueType) over FontFile3 (CFF/OpenType).
-        // Type 1 (FontFile) is not handled — browsers cannot consume it
-        // directly and conversion would be a substantial extra dependency.
         PdfStream? fontProgram = null;
         string? format = null;
         string? fontFile3Subtype = null;
@@ -292,6 +369,7 @@ internal static class FontEmbedder
         {
             byte[]? wrapped = TryWrapCff(
                 fontDict,
+                baseFont,
                 fontBytes, fontFile3Subtype, descriptor, descendant, pdfFont, resolver);
             if (wrapped is null)
             {
@@ -311,8 +389,8 @@ internal static class FontEmbedder
         {
             try
             {
-                (bool isBold, bool isItalic) = DetectStyle(descriptor);
-                fontBytes = TrueTypeFontPatch.WithRequiredTables(fontBytes, ResolveFontName(descriptor), isBold, isItalic);
+                FontStyle style = TextStyle(baseFont, descriptor, resolver);
+                fontBytes = TrueTypeFontPatch.WithRequiredTables(fontBytes, ResolveFontName(descriptor), style.IsBold, style.IsItalic);
             }
             catch (FontRenderingException)
             {
@@ -320,19 +398,139 @@ internal static class FontEmbedder
             }
         }
 
+        return Register(fontBytes, format, baseFont, writer, emittedFamilies);
+    }
+
+    // Adds the @font-face rule, unless the same program has one, and returns its family.
+    private static string Register(
+        byte[] fontBytes, string format, string baseFont, SvgWriter writer, Dictionary<string, byte[]> emittedFamilies)
+    {
         // The family-name format encodes the sanitized BaseFont and the byte
         // length so that two same-named subsets with different contents
-        // produce different family names. We use length rather than a hash
-        // for speed; collisions on (name, length) are vanishingly rare in
-        // practice and harmless when they do occur (the second font silently
-        // shares the first font's @font-face).
-        string family = $"chuvadi_{SanitizeFontName(baseFont)}_{fontBytes.Length:X}";
-        if (emittedFamilies.Add(family))
+        // produce different family names. Two with the same length too are told
+        // apart by a number (3.38.0).
+        string name = $"chuvadi_{SanitizeFontName(baseFont)}_{fontBytes.Length:X}";
+        string family = name;
+        for (int n = 2; emittedFamilies.TryGetValue(family, out byte[]? known) && !known.AsSpan().SequenceEqual(fontBytes); n++)
+        {
+            family = name + "_" + n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        if (emittedFamilies.TryAdd(family, fontBytes))
         {
             string dataUrl = $"data:font/{format};base64,{Convert.ToBase64String(fontBytes)}";
             writer.AddFontFace(family, dataUrl, format);
         }
         return family;
+    }
+
+    // The glyphs of a simple font's TrueType or CFF program. Producers such as
+    // LibreOffice give Indic text in such fonts: one code for a conjunct or a vowel sign
+    // that is already in its place, which a browser would arrange once more.
+    private static CompositeFontGlyphs? TryGetSimpleGlyphs(
+        PdfDictionary fontDict, PdfFont pdfFont, IPdfObjectResolver resolver, byte[]? embedded)
+    {
+        if (ResolveFontDescriptor(fontDict, null, resolver) is not PdfDictionary descriptor)
+        {
+            return null;
+        }
+
+        PdfStream? stream = null;
+        foreach (string key in new[] { "FontFile2", "FontFile3" })
+        {
+            if (stream is null && descriptor.TryGetValue(PdfName.Intern(key), out PdfPrimitive? entry))
+            {
+                stream = resolver.Resolve(entry) as PdfStream;
+            }
+        }
+
+        if (stream is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            FontRenderer program = new FontRenderer(StreamDecoder.Decode(stream));
+            Func<int, int> browser = embedded is null ? _ => 0 : BrowserLookup(embedded, new FontRenderer(embedded));
+            bool symbolic = IsSymbolic(descriptor);
+            Dictionary<int, int> byCode = new Dictionary<int, int>();
+            Dictionary<int, int> byCharacter = new Dictionary<int, int>();
+            for (int code = 0; code < 256; code++)
+            {
+                int glyph = EmbeddedGlyphs.ForSimpleCode(program, pdfFont, code, symbolic);
+                if (glyph > 0)
+                {
+                    byCode[code] = glyph;
+                }
+
+                int character = SingleCodePoint(pdfFont.DecodeCode(code));
+                if (character >= 0)
+                {
+                    byCharacter[character] = browser(character);
+                }
+            }
+
+            return new CompositeFontGlyphs(program.GetGlyphOutline, byCode, byCharacter, browser);
+        }
+        catch (Exception ex) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(ex))
+        {
+            // A program that cannot be read is left to the text elements.
+            return null;
+        }
+    }
+
+    // The glyph a browser finds for a character: through a Unicode subtable when there
+    // is one, otherwise through a (3,0) symbol subtable at U+F000 plus the character.
+    private static Func<int, int> BrowserLookup(byte[] program, FontRenderer renderer)
+    {
+        bool unicodeCmap = HasCmapSubtable(program, unicode: true);
+        bool symbolCmap = HasCmapSubtable(program, unicode: false);
+        return character =>
+            unicodeCmap ? renderer.GetGlyphIndexUnicode(character)
+            : symbolCmap && character <= 0xFF ? renderer.GetGlyphIndexForCode(character, symbolic: true)
+            : 0;
+    }
+
+    // The glyphs of an embedded Type 1 program, and the glyph each character of the
+    // text finds: the one its code draws. Null when the font has no such program or
+    // it cannot be read.
+    private static (Type1Converter Glyphs, Dictionary<int, int> CharacterToGlyph)? TryConvertType1(
+        PdfDictionary fontDict, PdfFont? pdfFont, IPdfObjectResolver resolver)
+    {
+        if (pdfFont is null
+            || ResolveFontDescriptor(fontDict, null, resolver) is not PdfDictionary descriptor
+            || !descriptor.TryGetValue(PdfName.Intern("FontFile"), out PdfPrimitive? entry)
+            || resolver.Resolve(entry) is not PdfStream program)
+        {
+            return null;
+        }
+
+        try
+        {
+            if (Type1FontRenderer.Create(StreamDecoder.Decode(program), fontDict, resolver) is not Type1FontRenderer font)
+            {
+                return null;
+            }
+
+            Type1Converter glyphs = new Type1Converter(font);
+            Dictionary<int, int> characterToGlyph = new Dictionary<int, int>();
+            for (int code = 0; code < 256; code++)
+            {
+                int character = SingleCodePoint(pdfFont.DecodeCode(code));
+                if (character >= 0x20 && !SvgWriter.IsForbidden(character) && glyphs.GlyphByCode.TryGetValue(code, out int glyph) && glyph > 0)
+                {
+                    characterToGlyph.TryAdd(character, glyph);
+                }
+            }
+
+            return glyphs.GlyphByCode.Count > 0 ? (glyphs, characterToGlyph) : null;
+        }
+        catch (Exception ex) when (!Chuvadi.Pdf.Primitives.PdfWorkScope.IsAbort(ex))
+        {
+            // A program that cannot be read is left to the fallback font.
+            return null;
+        }
     }
 
     // TrueType (0x00010000, 'true') or OpenType ('OTTO') font data.
@@ -539,6 +737,7 @@ internal static class FontEmbedder
     /// pre-v2.1.6 behaviour).
     /// </summary>
     /// <param name="fontDict">The font dictionary (for a simple font's /Encoding /Differences).</param>
+    /// <param name="baseFont">The font's name without its subset prefix (for its style).</param>
     /// <param name="cffBytes">The decoded CFF program.</param>
     /// <param name="subtype">The /FontFile3 subtype (Type1C or CIDFontType0C).</param>
     /// <param name="descriptor">The resolved FontDescriptor (for style flags).</param>
@@ -547,6 +746,7 @@ internal static class FontEmbedder
     /// <param name="resolver">Resolver for indirect object references.</param>
     private static byte[]? TryWrapCff(
         PdfDictionary? fontDict,
+        string baseFont,
         byte[] cffBytes,
         string subtype,
         PdfDictionary descriptor,
@@ -615,7 +815,7 @@ internal static class FontEmbedder
             return null;
         }
 
-        (bool isBold, bool isItalic) = DetectStyle(descriptor);
+        FontStyle style = TextStyle(baseFont, descriptor, resolver);
 
         // The PostScript name passed to OpenTypeFontBuilder is for the OTTO
         // /name table; it is sanitised by the builder. We pass the FontName
@@ -625,7 +825,7 @@ internal static class FontEmbedder
         try
         {
             return OpenTypeFontBuilder.Build(
-                cffBytes, loader, unicodeToGid, psName, isBold, isItalic);
+                cffBytes, loader, unicodeToGid, psName, style.IsBold, style.IsItalic);
         }
         catch (FontRenderingException)
         {
@@ -730,12 +930,7 @@ internal static class FontEmbedder
             return null;
         }
 
-        bool unicodeCmap = HasCmapSubtable(program, unicode: true);
-        bool symbolCmap = HasCmapSubtable(program, unicode: false);
-        int Browser(int cp) =>
-            unicodeCmap ? renderer.GetGlyphIndexUnicode(cp)
-            : symbolCmap && cp <= 0xFF ? renderer.GetGlyphIndexForCode(cp, symbolic: true)
-            : 0;
+        Func<int, int> browser = BrowserLookup(program, renderer);
 
         int first = resolver.Resolve(fontDict.TryGetValue(PdfName.Intern("FirstChar"), out PdfPrimitive? fc) ? fc : PdfNull.Value) is PdfInteger fi ? fi.Value : 0;
         PdfPrimitive widthsValue = resolver.Resolve(fontDict.TryGetValue(PdfName.Intern("Widths"), out PdfPrimitive? w) ? w : PdfNull.Value);
@@ -768,7 +963,7 @@ internal static class FontEmbedder
 
             map[cp] = gid;
             char byEncoding = pdfFont.GetEncodingCharacter(code);
-            differs |= byEncoding != '\0' && byEncoding != cp && Browser(cp) != gid;
+            differs |= byEncoding != '\0' && byEncoding != cp && browser(cp) != gid;
         }
 
         if (!differs)
@@ -782,7 +977,7 @@ internal static class FontEmbedder
         {
             if (!map.ContainsKey(cp) && !char.IsSurrogate((char)cp))
             {
-                int gid = Browser(cp);
+                int gid = browser(cp);
                 if (gid > 0)
                 {
                     map[cp] = gid;
@@ -953,21 +1148,20 @@ internal static class FontEmbedder
         return false;
     }
 
-    /// <summary>
-    /// Determines bold/italic style from the FontDescriptor. Bold is read from
-    /// the ForceBold flag (PDF 32000-1 Table 121, bit 19 → mask 0x40000);
-    /// italic from either the Italic flag (bit 7 → mask 0x40) or a non-zero
-    /// ItalicAngle. Bit positions are 1-based per the table.
-    /// </summary>
-    private static (bool IsBold, bool IsItalic) DetectStyle(PdfDictionary descriptor)
+    // The style the text elements are given, as the display list decides it. A bold
+    // font has to say that it is bold, or the browser makes it bolder still.
+    private static FontStyle TextStyle(string baseFont, PdfDictionary descriptor, IPdfObjectResolver resolver)
     {
-        int flags = descriptor.GetInteger(PdfName.Intern("Flags"), 0);
-        double italicAngle = descriptor.GetNumber(PdfName.Intern("ItalicAngle"), 0.0);
+        double? Number(string key) => descriptor.TryGetValue(PdfName.Intern(key), out PdfPrimitive? value)
+            ? resolver.Resolve(value) switch
+            {
+                PdfInteger i => i.Value,
+                PdfReal real => real.Value,
+                _ => null,
+            }
+            : null;
 
-        bool isBold = (flags & 0x40000) != 0;
-        bool isItalic = (flags & 0x40) != 0 || italicAngle != 0.0;
-
-        return (isBold, isItalic);
+        return FontStyleClassifier.Classify(baseFont, (int?)Number("Flags"), Number("ItalicAngle"), (int?)Number("StemV"));
     }
 
     /// <summary>

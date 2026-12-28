@@ -119,6 +119,20 @@ public sealed class Type1FontRenderer
         return ParseCharStrings(privatePart, ParseLenIV(privatePart)).Keys;
     }
 
+    // The units of the program's em, from its /FontMatrix: 1000 for nearly all.
+    internal int UnitsPerEm
+    {
+        get
+        {
+            double units = Math.Round(1.0 / Math.Abs(_fontMatrix[0]));
+            return units is >= 16 and <= 16384 ? (int)units : 1000;
+        }
+    }
+
+    // The name of the glyph drawn for a code, or null when there is none.
+    internal string? GetGlyphName(int code) =>
+        code is >= 0 and < 256 && _charstrings.ContainsKey(_encoding[code]) ? _encoding[code] : null;
+
     /// <summary>
     /// Returns the outline path for <paramref name="code"/>, scaled to
     /// <paramref name="pointSize"/>, and reports the glyph advance in points.
@@ -774,6 +788,7 @@ public sealed class Type1FontRenderer
 
         // Entries: dup <index> <length> RD <binary> NP
         int scan = pos;
+        int csMark = IndexOf(data, "/CharStrings", pos);
         while (true)
         {
             int dup = IndexOf(data, "dup ", scan);
@@ -782,7 +797,6 @@ public sealed class Type1FontRenderer
                 break;
             }
             // Stop if we've run into CharStrings.
-            int csMark = IndexOf(data, "/CharStrings", pos);
             if (csMark >= 0 && dup > csMark)
             {
                 break;

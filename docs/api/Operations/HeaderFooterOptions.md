@@ -130,13 +130,21 @@ System.DateTimeOffset? Timestamp
 
 Gets or initialises the caller-supplied timestamp for the date/time tokens, or null.
 
+### `Numbering`
+
+```csharp
+StampNumbering? Numbering
+```
+
+Gets or initialises the running number for the `{number}` token, or null (the default) for none (3.38.0, D-1029). It sets the start value, zero padding, prefix, suffix, style (arabic, roman, letters) and whether the first page is numbered. `{page}` and `{total}` are not affected.
+
 ### `PlaceInDisplaySpace`
 
 ```csharp
 bool PlaceInDisplaySpace
 ```
 
-Gets or initialises whether the bands are placed on the page as a viewer shows it (3.34.0, D-335): inside the shown box (the CropBox intersected with the MediaBox) and upright after the page's `/Rotate`, so the header is at the top of what the reader sees. Default: false, the historical placement on the unrotated MediaBox. With this set, `HeaderFooter.ResolveSegments` gives positions in display space (see `Chuvadi.Pdf.Documents.PdfPage.GetDisplayTransform`).
+Gets or initialises whether the bands are placed on the page as a viewer shows it (3.34.0, D-335): inside the shown box (the CropBox intersected with the MediaBox) and upright after the page's `/Rotate`, so the header is at the top of what the reader sees. Default: false, the historical placement on the unrotated MediaBox. With this set, `HeaderFooter.ResolveSegments` gives positions in display space (see `Chuvadi.Pdf.Documents.PdfPage.GetDisplayTransform`). Since 3.38.0 `StampPipeline.AddHeaderFooter` honours it too.
 
 ### `PreserveEncryption`
 

@@ -506,6 +506,7 @@ python tools/gen_api_docs.py
 | [StandardFontEmbedOptions](Operations/StandardFontEmbedOptions.md) | class | Options for `StandardFontEmbedder`. |
 | [StandardFontEmbedResult](Operations/StandardFontEmbedResult.md) | class | What `StandardFontEmbedder.Embed(Chuvadi.Pdf.Documents.PdfDocument, System.IO.Stream, Chuvadi.Pdf.Operations.StandardFontEmbedOptions)` did. |
 | [StandardFontEmbedder](Operations/StandardFontEmbedder.md) | class | Embeds the standard 14 text fonts (Helvetica, Times, Courier) that a document names but does not embed, as subsetted Liberation fonts with the same metrics, so the document looks the same in every viewer (3.33.0). |
+| [TextStampOptions](Operations/TextStampOptions.md) | class | Options for a single-line text stamp or page number: where it goes, how it looks, how it is numbered, and whether it follows the page's rotation. |
 | [TextStamper](Operations/TextStamper.md) | class | Draws a single line of text at one of twelve anchor positions on selected pages, with template-token substitution (page numbers in several styles, file name/path, caller-supplied date/time, literal text). |
 
 ## Chuvadi.Pdf.PdfA

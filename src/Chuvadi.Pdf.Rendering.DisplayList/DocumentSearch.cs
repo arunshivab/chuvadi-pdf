@@ -4,6 +4,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,10 +17,17 @@ namespace Chuvadi.Pdf.Rendering.DisplayList;
 /// matches asynchronously.
 /// </summary>
 /// <remarks>
-/// Builds on <see cref="PdfPageExtensions.GetTextRuns"/>. Concatenates the
-/// page's text runs in reading order, performs a sliding-window string
+/// Reads the page's text in reading order, performs a sliding-window string
 /// search, and emits matches as they're found. Cancellation is checked
 /// between pages and between matches.
+/// <para>
+/// Since 3.38.0, text that the PDF gives a replacement for (/ActualText) is
+/// searched as that replacement, and a space is read between two pieces of
+/// text only where there is a gap or a new line between them. A query is also
+/// found with a space where two pieces touch, without one across a gap too narrow
+/// to be sure of, and where its words follow each other in the order the page is
+/// drawn in or in the order of its lines.
+/// </para>
 /// </remarks>
 public static class DocumentSearch
 {
@@ -47,10 +55,10 @@ public static class DocumentSearch
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            // Build the page's logical text + per-character run+offset map.
-            (string text, List<int> runIndex, List<int> charOffsetInRun, IReadOnlyList<TextRun> runs)
-                = await Task.Run(() => BuildPageText(document, pageIdx), cancellationToken)
-                    .ConfigureAwait(false);
+            // The page's logical text, and where each character came from.
+            SearchPageText page = await Task.Run(() => ReadPage(document, pageIdx), cancellationToken)
+                .ConfigureAwait(false);
+            string text = page.Text;
 
             if (text.Length == 0) { continue; }
 
@@ -67,103 +75,96 @@ public static class DocumentSearch
                 if (needle.Length == 0) { continue; }
             }
 
-            // Find matches in the concatenated text.
-            int from = 0;
-            while (true)
+            foreach (SearchMatch match in FindOnPage(page, pageIdx, haystack, origin, needle, comparison, opts.WholeWord))
             {
-                int foundAt = haystack.IndexOf(needle, from, comparison);
-                if (foundAt < 0) { break; }
-                (int matchIdx, int matchLen) = origin is null
-                    ? (foundAt, needle.Length)
-                    : ToPageText(text, origin, foundAt, needle.Length);
-                if (!opts.WholeWord || IsWholeWord(text, matchIdx, matchLen))
-                {
-                    SearchMatch match = BuildMatch(pageIdx, matchIdx, matchLen, runIndex, charOffsetInRun, runs);
-                    yield return match;
-                    cancellationToken.ThrowIfCancellationRequested();
-                }
-                from = foundAt + Math.Max(1, needle.Length);
+                yield return match;
+                cancellationToken.ThrowIfCancellationRequested();
             }
         }
     }
 
-    private static (string Text, List<int> RunIndex, List<int> CharOffsetInRun, IReadOnlyList<TextRun> Runs)
-        BuildPageText(PdfDocument document, int pageIdx)
+    // The matches in the page's text, and those that only another reading of the
+    // page has, in the order of the text.
+    private static List<SearchMatch> FindOnPage(
+        SearchPageText page, int pageIdx, string haystack, List<int>? origin, string needle, StringComparison comparison, bool wholeWord)
     {
-        IReadOnlyList<TextRun> runs = document.GetTextRuns(pageIdx);
-        System.Text.StringBuilder sb = new();
-        List<int> runIndex = new();
-        List<int> charOffsetInRun = new();
-        for (int r = 0; r < runs.Count; r++)
+        List<SearchMatch> matches = new List<SearchMatch>();
+        int from = 0;
+        while (from <= haystack.Length)
         {
-            string txt = runs[r].Unicode;
-            for (int c = 0; c < txt.Length; c++)
+            int foundAt = haystack.IndexOf(needle, from, comparison);
+            if (foundAt < 0) { break; }
+            (int matchIdx, int matchLen) = origin is null
+                ? (foundAt, needle.Length)
+                : ToPageText(page.Text, origin, foundAt, needle.Length);
+            if (!wholeWord
+                || (IsWholeWord(page, matchIdx, matchLen) && !EndsInsideALetter(haystack, origin, foundAt + needle.Length)))
             {
-                sb.Append(txt[c]);
-                runIndex.Add(r);
-                charOffsetInRun.Add(c);
+                matches.Add(new SearchMatch(pageIdx, matchIdx, matchLen, page.Boxes(matchIdx, matchLen)));
             }
-            // Insert a space between runs so word-boundary detection works
-            // without merging adjacent runs into one logical word.
-            if (r < runs.Count - 1)
+
+            from = foundAt + Math.Max(1, needle.Length);
+        }
+
+        SearchLetters.Query query = new SearchLetters.Query(needle);
+        if (query.Letters.Length == 0 || needle.Length == 1) { return matches; }
+
+        // A match in another reading that shares characters with one already found
+        // is not another match.
+        int inTheText = matches.Count;
+        bool[] found = new bool[page.Text.Length];
+        foreach (SearchMatch match in matches)
+        {
+            Array.Fill(found, true, match.CharacterOffset, match.Length);
+        }
+
+        SearchLetters letters = page.Letters(haystack, origin);
+        foreach (int[] places in OtherMatches(page, letters, found, query, comparison, wholeWord))
+        {
+            // The match is one stretch of the text; it can hold a space the query has not.
+            int length = EndOfCharacter(page.Text, places[^1]) - places[0];
+            matches.Add(new SearchMatch(pageIdx, places[0], length, page.Boxes(places[0], length)));
+        }
+
+        foreach (SearchLetters order in page.OtherOrders(letters))
+        {
+            foreach (int[] places in OtherMatches(page, order, found, query, comparison, wholeWord))
             {
-                sb.Append(' ');
-                runIndex.Add(-1);
-                charOffsetInRun.Add(0);
+                matches.Add(new SearchMatch(pageIdx, places[0], places.Length, page.Boxes(places)));
             }
         }
-        return (sb.ToString(), runIndex, charOffsetInRun, runs);
+
+        return matches.Count == inTheText ? matches : matches.OrderBy(match => match.CharacterOffset).ToList();
     }
 
-    private static SearchMatch BuildMatch(
-        int pageIdx, int matchStart, int matchLen,
-        List<int> runIndex, List<int> charOffsetInRun, IReadOnlyList<TextRun> runs)
+    // The matches in a reading that are not found yet, each as the places of its
+    // characters in the page's text. They are marked as found.
+    private static IEnumerable<int[]> OtherMatches(
+        SearchPageText page, SearchLetters letters, bool[] found, SearchLetters.Query query, StringComparison comparison, bool wholeWord)
     {
-        // Determine which run(s) the match spans, and produce a bounding rect per run.
-        List<Rect> boxes = new();
-        int? currentRun = null;
-        int? glyphFrom = null;
-        int glyphTo = 0;
-
-        for (int i = matchStart; i < matchStart + matchLen; i++)
+        int count = query.Letters.Length;
+        for (int at = letters.Find(query, 0, comparison); at >= 0; at = letters.Find(query, at + count, comparison))
         {
-            int r = runIndex[i];
-            if (r < 0) { continue; }   // run-boundary placeholder space
-            int g = charOffsetInRun[i];
-            if (currentRun is null || currentRun.Value != r)
+            int[] places = Enumerable.Range(at, count).Select(letters.At).Distinct().ToArray();
+            if (Array.Exists(places, place => found[place]) || (wholeWord && !IsWholeWord(page, letters, query, at)))
             {
-                if (currentRun is not null && glyphFrom is not null)
-                {
-                    boxes.Add(BoundingBoxOfGlyphRange(runs[currentRun.Value], glyphFrom.Value, glyphTo));
-                }
-                currentRun = r;
-                glyphFrom = g;
-                glyphTo = g;
+                continue;
             }
-            else { glyphTo = g; }
-        }
-        if (currentRun is not null && glyphFrom is not null)
-        {
-            boxes.Add(BoundingBoxOfGlyphRange(runs[currentRun.Value], glyphFrom.Value, glyphTo));
-        }
 
-        return new SearchMatch(pageIdx, matchStart, matchLen, boxes);
+            foreach (int place in places)
+            {
+                found[place] = true;
+            }
+
+            yield return places;
+        }
     }
 
-    private static Rect BoundingBoxOfGlyphRange(TextRun run, int fromGlyph, int toGlyph)
+    // As GetTextRuns, within the document's limits, but with the /ActualText.
+    private static SearchPageText ReadPage(PdfDocument document, int pageIdx)
     {
-        if (run.Glyphs.Count == 0) { return run.BoundingBox; }
-        int lo = Math.Max(0, Math.Min(fromGlyph, toGlyph));
-        int hi = Math.Min(run.Glyphs.Count - 1, Math.Max(fromGlyph, toGlyph));
-        double minX = double.MaxValue, maxX = double.MinValue;
-        for (int i = lo; i <= hi; i++)
-        {
-            double x = run.Glyphs[i].X;
-            double xEnd = x + run.Glyphs[i].Advance;
-            if (x < minX) { minX = x; }
-            if (xEnd > maxX) { maxX = xEnd; }
-        }
-        return new Rect(minX, run.BoundingBox.Y, maxX - minX, run.BoundingBox.Height);
+        using Chuvadi.Pdf.Primitives.PdfWorkScope scope = Chuvadi.Pdf.Primitives.PdfWorkScope.Enter(document.Objects.Limits, onWarning: document.Objects.OnWarning);
+        return SearchPageText.Build(TextRunExtractor.Extract(DisplayListBuilder.BuildForSearch(document, pageIdx)));
     }
 
     // The compatibility decomposition (NFKD) of each character, the minus
@@ -204,16 +205,56 @@ public static class DocumentSearch
     private static (int Start, int Length) ToPageText(string text, List<int> origin, int start, int length)
     {
         int first = origin[start];
-        int last = origin[start + length - 1];
-        int lastWidth = char.IsHighSurrogate(text[last]) && last + 1 < text.Length ? 2 : 1;
-        return (first, last + lastWidth - first);
+        return (first, EndOfCharacter(text, origin[start + length - 1]) - first);
     }
 
-    private static bool IsWholeWord(string text, int start, int length)
+    private static int EndOfCharacter(string text, int at) =>
+        at + (char.IsHighSurrogate(text[at]) && at + 1 < text.Length ? 2 : 1);
+
+    private static bool IsWholeWord(SearchPageText page, int start, int length) =>
+        IsWordStart(page, start) && IsWordEnd(page, start + length);
+
+    // The same for a match in another reading: its ends are held against the page's text.
+    private static bool IsWholeWord(SearchPageText page, SearchLetters letters, SearchLetters.Query query, int at)
     {
-        bool leftOk = start == 0 || !char.IsLetterOrDigit(text[start - 1]);
-        int end = start + length;
-        bool rightOk = end >= text.Length || !char.IsLetterOrDigit(text[end]);
-        return leftOk && rightOk;
+        int last = at + query.Letters.Length - 1;
+        return (query.StartsWithSpace || IsWordStart(page, letters.At(at)))
+            && (query.EndsWithSpace
+                || (IsWordEnd(page, EndOfCharacter(page.Text, letters.At(last))) && !letters.EndsInsideALetter(last)));
     }
+
+    private static bool IsWordStart(SearchPageText page, int start)
+    {
+        string text = page.Text;
+        return start == 0 || !IsPartOfAWord(text[start - 1]) || (page.IsWordEdge(start) && !IsMark(text[start]));
+    }
+
+    private static bool IsWordEnd(SearchPageText page, int end)
+    {
+        // An accent left over is not looked at, whether it is part of the letter
+        // (as é is one character) or stands after it.
+        string text = page.Text;
+        while (end < text.Length && IsAccent(text[end])) { end++; }
+        return end >= text.Length || !IsPartOfAWord(text[end]) || (page.IsWordEdge(end) && !IsMark(text[end]));
+    }
+
+    // Letters, digits, and what belongs to the letter before it: vowel signs,
+    // viramas and other combining marks, and the joiners used with them (since
+    // 3.38.0; before, a word ended at its first vowel sign).
+    private static bool IsPartOfAWord(char c) => char.IsLetterOrDigit(c) || c is '\u200C' or '\u200D' || IsMark(c);
+
+    // Combining Diacritical Marks: the accents of Latin, Greek and Cyrillic letters, and
+    // the marks and variation selectors used with symbols (1 with a keycap is still 1).
+    private static bool IsAccent(char c) => c is (>= '\u0300' and <= '\u036F') or (>= '\u1AB0' and <= '\u1AFF')
+        or (>= '\u1DC0' and <= '\u1DFF') or (>= '\u20D0' and <= '\u20FF') or (>= '\uFE00' and <= '\uFE0F') or (>= '\uFE20' and <= '\uFE2F');
+
+    private static bool IsMark(char c) => char.GetUnicodeCategory(c) is System.Globalization.UnicodeCategory.NonSpacingMark
+        or System.Globalization.UnicodeCategory.SpacingCombiningMark
+        or System.Globalization.UnicodeCategory.EnclosingMark;
+
+    // A vowel sign of two parts is one character of the page and two of the folded
+    // text (ொ is ெ and ா), so a match can end between them: மெ is not a word of மொழி.
+    private static bool EndsInsideALetter(string folded, List<int>? origin, int end) =>
+        origin is not null && end < folded.Length && origin[end] == origin[end - 1]
+        && char.GetUnicodeCategory(folded[end]) == System.Globalization.UnicodeCategory.SpacingCombiningMark;
 }

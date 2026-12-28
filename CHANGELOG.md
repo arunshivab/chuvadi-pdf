@@ -10,6 +10,182 @@ rationale live in `docs/CHANGE-LOG.md` (an append-only decision log,
 numbered A01..ANN).
 
 ---
+## [3.38.0] - 2026-12-28
+
+### Added
+
+- **Page numbers in headers and footers can start at any value** (D-1029).
+  `HeaderFooterOptions.Numbering` takes the existing `StampNumbering` and fills
+  the `{number}` token: start value, zero padding, prefix, suffix, roman or
+  letter style, and first-page handling. `HeaderFooter.Apply`,
+  `ResolveSegments`, `ResolveText` and `StampPipeline.AddHeaderFooter` all use
+  it. `{page}` and `{total}` keep their meaning. On a page the numbering skips,
+  only the segments that use `{number}` are left out. Without a numbering,
+  `{number}` is replaced by nothing, as before.
+- **Text stamps and page numbers that follow the page's rotation** (D-1029). New
+  `TextStampOptions` (anchor, margins, font, colour, pages, numbering, tokens and
+  `PlaceInDisplaySpace`), used by the new overloads
+  `TextStamper.Apply(Stream, PdfDocument, string, TextStampOptions, ...)` and
+  `StampPipeline.AddTextStamp(string, TextStampOptions)`. With
+  `PlaceInDisplaySpace`, the text is placed on the page as a viewer shows it: in
+  the CropBox and upright after `/Rotate` (90, 180 or 270, set on the page or
+  inherited). It is off by default, and the existing overloads are unchanged.
+- **`StampPipeline.AddTextWatermark` can follow the page's rotation** (D-1036).
+  A new overload takes `placeInDisplaySpace`: the watermark is centred on the page
+  as shown and its angle is measured from the upright view. The existing method
+  keeps the unrotated placement.
+
+- **`PageRedactionReport.UncertainTextRunsRemoved`,
+  `RedactionVerification.UncertainPages` and
+  `PdfWarningKind.TextPositionUncertain`** (D-1114), for the fix below.
+
+### Fixed
+
+- **Redaction could leave the text under a rectangle, and the verifier called the
+  page clean** (D-1114, security fix), when the file does not state the widths of a
+  font: one that is not embedded, is not one of the standard 14 and has no
+  `/Widths` (or only `/MissingWidth`), or a character outside `/Widths`. Each viewer
+  then draws with widths of its own, so the letters, and all that follows on the
+  line, stand elsewhere than the library works out: a rectangle over SECRET left
+  "ET" in the file and took letters of the words beside it. Every text run that a
+  rectangle may touch is now removed whole. This can be more than the rectangle covers;
+  the page's report counts these runs and a warning names the fonts.
+  `RedactionVerifier.Verify` lists the pages it cannot be sure of in
+  `UncertainPages`, and `IsClean` is then false. Redaction by pattern goes by the
+  text and removes just the match, as before. Fonts with known widths give the same
+  files as before.
+  A name that only resembles a standard font, such as `Times` or `CourierStd`, counts as
+  such a font too, since viewers draw it with another (D-1133).
+  Known limit: search highlights, text runs and SVG still place this text by an assumed width.
+- **Redaction could change letters it kept** (D-1133, bug fix). On a line that loses
+  text, character code 13 was written as a raw carriage return, which readers take for
+  code 10. The letter with that code became another or vanished, and the rest of the line
+  moved: "dependency" became "deendency" in a LibreOffice document. Fonts that number
+  their letters from 1, as LibreOffice embeds them, and TeX fonts ("fl") use this code.
+  Files redacted by earlier versions keep the fault; redact the original again.
+- **Search reads the text a PDF carries, and adds no space inside a word**
+  (D-1041, bug fix). `DocumentSearch` ignored `/ActualText` and put a space
+  between any two pieces of text, touching or not. Words such as மொழி and हिन्दी,
+  labels that mix scripts, words drawn letter by letter and `H2O` with a lowered
+  digit were not found; phrases were missed where two spaces were read for one
+  gap. Text is now read as its `/ActualText` where the content has one, and a
+  space is read only where there is a gap or a new line. Pieces drawn one after
+  another on a slope stay in order, so a diagonal watermark is found, and so do
+  right-to-left letters drawn one by one.
+  `SearchMatch.CharacterOffset` counts in the text as now read.
+- **Search finds a phrase in every way the page can be read** (D-1065). A query
+  may have a space where two pieces of text touch (`office :` finds `office:`), so
+  what was found by the false spaces above still is; a whole-word search takes no
+  part of a longer word. A gap too narrow to be sure of, 0.12 to 0.15 em, is read
+  both ways: `pdfTEX` and `pdf TEX` are both found in the logo. Phrases are also
+  found in the order the page is drawn in, such as down a column whose line runs
+  over the next one, and in the order of its lines. A match whose characters do
+  not stand together in the page's text has the offset of its first character, the
+  number of its characters as `Length`, and exact boxes. Hits that share
+  characters are given once.
+- **Letters of simple fonts stand where the PDF puts them, in SVG, text runs and
+  search highlights** (D-1041, D-1060, bug fix). The display list took every
+  letter as half an em wide when the font's `/Widths` is an indirect object, as
+  many producers write it (pdfTeX, for one). In SVG the letters of a word stood
+  apart or ran together, `GetTextRuns` and `SearchMatch.BoundingBoxes` gave wrong
+  places, and spaces were missed or added. PNG was right and is unchanged.
+- **SVG closed up the gaps between words** (D-1072, bug fix). When a font is not
+  embedded in the SVG, a word drawn after a gap (a number in a `TJ` array, as
+  pdfTeX writes every word space, or a new position) was moved left to the end of
+  the word before it, and the error grew along the line. Every letter now stands
+  where the PDF puts it. Text runs, search highlights and PNG were right.
+- **SVG shows embedded Type 1 fonts** (D-1074). Browsers cannot read a Type 1
+  program (`/FontFile`, as pdfTeX embeds it), so such text was shown in another
+  font, and mathematical symbols as other characters. Its glyphs are now written into an
+  OpenType font in the SVG. The text stays text; a glyph that stands for several
+  letters, such as the ligature ffi, is drawn by its outline over transparent
+  text. SVG files of such pages are larger. Hints are not carried over.
+- **SVG uses each font's own program** (D-1074, bug fix). Two subsets of one font
+  on a page have the same name, and the second was shown with the first one's
+  glyphs or in another font. A glyph with no text is now drawn for every kind of
+  embedded font, and is the glyph PNG draws.
+- **SVG: bold and italic fonts were made bolder or slanted again** by the browser
+  when the font program did not say that it is bold or italic (D-1074, bug fix).
+- **SVG files with U+FFFE or U+FFFF in their text did not open** (D-1074, bug
+  fix): XML does not allow these characters. They are left out of the SVG's text and
+  their glyphs are drawn: from the embedded font or, when the font is not
+  embedded, from the one PNG uses in its place (D-1086). The new warning
+  `PdfWarningKind.CharacterLeftOut` gives the page and the places, and says which
+  glyphs no font has, so that they are not drawn. PNG and text extraction are
+  unchanged.
+- **A search highlight counts glyphs, not characters** (D-1041, bug fix), so a
+  ligature before a word no longer moves the highlight along.
+- **Whole-word search counts combining marks as part of the word** (D-1060, bug
+  fix): vowel signs, viramas, other marks, and the joiners used with them. மொழ
+  was found as a whole word in மொழி. An accent at the end of a match is not
+  looked at, so `cafe` finds `café` as before, whether the accent is part of the
+  letter or a character of its own.
+- **Stamped text is copied and extracted exactly as given, and can be
+  searched** (D-1036, bug fix). Since 3.36.0, stamps, page numbers, headers,
+  footers and text watermarks lost every character that the font draws with an
+  alternate glyph: `BATES-000123` was read back as `BATES000123`, `2026-12-27` as
+  `20261227`, `A(1)` as `A1`, and Indic conjuncts and reordered vowels were
+  missing or wrong. Every code now stands for exactly the text it draws, so
+  readers that ignore `/ActualText` get the exact text too (D-1050). A glyph
+  drawn for other text than its own gets a second code, and letters drawn from
+  several glyphs, such as மொ or ষ্ঠা, become one glyph of the embedded subset,
+  with one width, so no reader finds a space inside the word. A character with
+  no glyph keeps its text too. Glyphs on one baseline are now written as one string instead of
+  one by one, so `DocumentSearch` finds words in them (it found none before).
+  The content of newly stamped files changes; their appearance does not. Files
+  stamped by earlier versions keep the old text.
+- **SVG drew the wrong glyphs for some composite fonts** (D-1050, bug fix). An
+  SVG text element finds a glyph by its character, so ligatures and conjuncts,
+  alternate forms that share a character, and vowel signs that a browser
+  rearranges were drawn wrong; Indic text was garbled. A run with such a glyph
+  is now drawn by its outlines, with its text kept, transparent, to select
+  and search; a space the library adds for a gap is not drawn (D-1074). Other
+  runs are unchanged. Outlines drawn for glyphs with no text now keep the text's
+  opacity.
+- **SVG garbled Tamil, Hindi and other Indic text in simple TrueType and CFF
+  fonts** (D-1086, bug fix), as LibreOffice embeds them. A run with a glyph that
+  its text would not show is drawn by its outlines, as in composite fonts. Such
+  SVG pages are larger. A Latin ligature whose letters the font has stays text,
+  and other runs are unchanged.
+- **Text used as a clip in a font that is not embedded takes the glyph PNG
+  draws** (D-1086, bug fix): the one the font's encoding names, even if its
+  ToUnicode says something else.
+- **Glyphs made from scaled, mirrored or turned parts were drawn without the
+  change** (D-1050, bug fix). In a TrueType font that makes `)` by turning `(`,
+  `)` was drawn as a misplaced `(`. Output changes only for such glyphs.
+- **`StampPipeline.AddHeaderFooter` ignored `PlaceInDisplaySpace`** (D-1029, bug
+  fix). It now places the bands on the page as shown, as `HeaderFooter.Apply`
+  does. Output changes only for callers that set the option.
+- **`PageContentFit.ScaleIfIntruding` looked at the wrong page edges on rotated
+  and cropped pages** (D-1029, bug fix). With `PlaceInDisplaySpace`, content in
+  the shown header or footer band is now found, and content beside the bands no
+  longer causes scaling. The content is followed through its matrices, text
+  positions and form XObjects; a clip that paints nothing does not count. Each
+  string is measured to its end (D-1050), so a line that reaches a band only by
+  its length is found.
+  Output changes only with `PlaceInDisplaySpace` on a page whose shown area is
+  not its unrotated MediaBox.
+
+### Decisions
+
+Taken by Arun on 28 December 2026 (D-1083). Reasons are in `docs/CHANGE-LOG.md`,
+A53 to A57.
+
+- **Search finds what is printed.** `its source` and `to put`, which earlier
+  versions found on one two-column page, stay unfound: the page reads "its flags"
+  and "to the". They were found only because letters were put in wrong places.
+- **A query may have a space where two pieces of text touch**, and an accent
+  stored on its own does not stop `cafe` from finding `café` as a whole word.
+- **SVG shows the real Type 1 font, and leaves out U+FFFE and U+FFFF** with a
+  warning, both in this release.
+- **Stamped Indic text: the greys at some glyph edges may differ** from 3.37,
+  because a cluster is now one glyph. Shapes and places are the same.
+- **SVG draws Indic text of simple fonts, as LibreOffice embeds them, by its
+  outlines**, in this release, though such files are larger.
+- **3.37.1 and 3.38.0 are dated 28 December 2026.**
+- **Design and decision documents and test files are never deleted.**
+
+---
 ## [3.37.1] - 2026-12-28
 
 ### Fixed
