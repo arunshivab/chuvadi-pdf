@@ -75,7 +75,8 @@
        baseline, because the previous release is not on any feed it can reach. -->
   <!-- D-535: packages introduced in this release have no previous-release
        baseline .nupkg, so they opt out of baseline comparison (package
-       validation still runs on them, just without a baseline). The list is set
+       validation still runs on them, just without a baseline). The list, empty
+       when a release adds no package, is set
        here — not in each .csproj — because Directory.Build.props is evaluated
        before the project body, so a flag set in the .csproj would not yet be
        visible to the baseline condition below. build\pack.ps1 keeps the same
@@ -83,17 +84,20 @@
        keep the two lists in step. D-743 (F-2): establish the property as false
        first, so it cannot be turned on for every package by an ambient
        environment variable of the same name (MSBuild surfaces env vars as
-       properties) — only the explicit two-name condition below sets it true, and
-       a project property overrides an env var. -->
+       properties) — only an explicit project-name condition sets it true, and
+       a project property overrides an env var.
+       D-1029: the list is empty. Chuvadi.Pdf.Codecs.Jpeg2000 shipped in 3.37.0, so
+       it has a baseline and is compared like every other package. For a package
+       added in a later release, add below this group, for that release only:
+         <PropertyGroup Condition="'$(MSBuildProjectName)' == 'The.New.Package'">
+           <ChuvadiBrandNewPackage>true</ChuvadiBrandNewPackage>
+         </PropertyGroup> -->
   <PropertyGroup>
     <ChuvadiBrandNewPackage>false</ChuvadiBrandNewPackage>
   </PropertyGroup>
-  <!-- A1 (D-815): Chuvadi.Pdf.Fonts.Cjk is held out of 3.37.0 (IsPackable=false in
-       its csproj), so it is no longer a brand-new *published* package and is not
-       listed here. Jpeg2000 remains the one brand-new package this release. -->
-  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Chuvadi.Pdf.Codecs.Jpeg2000'">
-    <ChuvadiBrandNewPackage>true</ChuvadiBrandNewPackage>
-  </PropertyGroup>
+  <!-- A1 (D-815): Chuvadi.Pdf.Fonts.Cjk is held out of the release (IsPackable=false
+       in its csproj), so it has no baseline and is not packed. List it here in the
+       release that first publishes it. -->
 
   <PropertyGroup Condition="$([MSBuild]::MakeRelative('$(MSBuildThisFileDirectory)', '$(MSBuildProjectDirectory)').Replace('\', '/').StartsWith('src/'))">
     <EnablePackageValidation>true</EnablePackageValidation>

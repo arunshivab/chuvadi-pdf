@@ -79,7 +79,7 @@ if ($BaselineVersion -ne "") {
     }
 
     # D-743 (F-2): ChuvadiBrandNewPackage is an internal per-project property set
-    # only by the two-name condition in Directory.Build.props. If it leaks in as an
+    # only by a project-name condition in Directory.Build.props. If it leaks in as an
     # ambient environment variable it would (absent the props default) switch off
     # baseline comparison for EVERY package and hide real API breaks. The props now
     # default it to false so an env var cannot win, but refuse here too so a
@@ -91,13 +91,12 @@ if ($BaselineVersion -ne "") {
     $BaselineDir = (Resolve-Path $BaselineDir).Path
 
     # Packages introduced in this release have no previous-release baseline.
-    # They opt out of baseline comparison via the two-name condition in
+    # They opt out of baseline comparison via a project-name condition in
     # Directory.Build.props (ChuvadiBrandNewPackage=true); keep the same list here
     # so the check below does not demand a baseline file for them (D-535). Keep
-    # this in step with the Directory.Build.props list.
-    $brandNewPackages = @(
-        'Chuvadi.Pdf.Codecs.Jpeg2000'
-    )
+    # this in step with the Directory.Build.props list. Empty since 3.37.1
+    # (D-1029): every package shipped in 3.37.0, so every one has a baseline.
+    $brandNewPackages = @()
 
     # Every packable src/ project needs its baseline package; a missing one
     # would otherwise skip that package's comparison without a word. Brand-new

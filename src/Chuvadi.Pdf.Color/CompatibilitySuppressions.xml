@@ -1,32 +1,7 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <!-- https://learn.microsoft.com/dotnet/fundamentals/package-validation/diagnostic-ids -->
+<!-- Empty since 3.37.1 (D-1021): the four suppressions here recorded the 3.37.0 ICC
+     namespace move (D-448) against the 3.36.0 baseline. Packages are now validated
+     against 3.37.0, which already has the moved types, so none is needed. -->
 <Suppressions xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
-  <Suppression>
-    <DiagnosticId>CP0001</DiagnosticId>
-    <Target>T:Chuvadi.Pdf.Color.ColorConversion</Target>
-    <Left>lib/net10.0/Chuvadi.Pdf.Color.dll</Left>
-    <Right>lib/net10.0/Chuvadi.Pdf.Color.dll</Right>
-    <IsBaselineSuppression>true</IsBaselineSuppression>
-  </Suppression>
-  <Suppression>
-    <DiagnosticId>CP0001</DiagnosticId>
-    <Target>T:Chuvadi.Pdf.Color.IccColorSpace</Target>
-    <Left>lib/net10.0/Chuvadi.Pdf.Color.dll</Left>
-    <Right>lib/net10.0/Chuvadi.Pdf.Color.dll</Right>
-    <IsBaselineSuppression>true</IsBaselineSuppression>
-  </Suppression>
-  <Suppression>
-    <DiagnosticId>CP0001</DiagnosticId>
-    <Target>T:Chuvadi.Pdf.Color.IccException</Target>
-    <Left>lib/net10.0/Chuvadi.Pdf.Color.dll</Left>
-    <Right>lib/net10.0/Chuvadi.Pdf.Color.dll</Right>
-    <IsBaselineSuppression>true</IsBaselineSuppression>
-  </Suppression>
-  <Suppression>
-    <DiagnosticId>CP0001</DiagnosticId>
-    <Target>T:Chuvadi.Pdf.Color.IccProfile</Target>
-    <Left>lib/net10.0/Chuvadi.Pdf.Color.dll</Left>
-    <Right>lib/net10.0/Chuvadi.Pdf.Color.dll</Right>
-    <IsBaselineSuppression>true</IsBaselineSuppression>
-  </Suppression>
 </Suppressions>

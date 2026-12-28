@@ -10,6 +10,43 @@ rationale live in `docs/CHANGE-LOG.md` (an append-only decision log,
 numbered A01..ANN).
 
 ---
+## [3.37.1] - 2026-12-28
+
+### Fixed
+
+- **Linearized output: catalog-reached outlines belong to the reaching page,
+  for any page** (D-957, bug fix). When an outline hierarchy is reached through a
+  catalog back-reference (a text annotation's `/Data`, a signature's
+  `/Reference`), the outline objects are now attributed to the page that reaches
+  them — a later page exactly as the first, and to the shared section when two or
+  more pages reach them — and counted in that page's object count (ISO 32000-1
+  F.3.7 / F.3.8: a page's section holds the objects it refers to, except page
+  tree nodes or other page objects). 3.37.0 did this only for the first page and
+  left a later page's reached outlines in part 9. **No public API change**;
+  output changes only for documents where a page back-references the catalog and
+  an outline hierarchy is present.
+- **Linearized output: the outline hint table is emitted only for a
+  document-level outline hierarchy** (D-957, bug fix). The generic outline hint
+  table (ISO 32000-1 F.4.4) is now written only when no page reaches the
+  outlines; when a page reaches them through the catalog — including under
+  `/PageMode /UseOutlines` — the outlines are that page's objects and the page
+  offset and shared object hint tables locate them, so no separate outline hint
+  table is written. This corrects the outline hint object count that qpdf 12
+  flagged for those shapes. **No public API change.**
+
+### Changed
+
+- **Packaging: `Chuvadi.Pdf.Color`'s compatibility-suppression list is empty
+  again** (D-1021). Its four entries recorded the 3.37.0 ICC namespace move
+  (D-448) against 3.36.0. Package validation now compares with 3.37.0, which
+  already has the moved types, so the entries matched nothing and failed the
+  release pack. Build metadata only: **no public API or behaviour change.**
+- **Packaging: `Chuvadi.Pdf.Codecs.Jpeg2000` is now compared with the previous
+  release like every other package** (D-1029). It was exempt as a brand-new
+  package in 3.37.0; that release is now its baseline, so all 35 packages are
+  checked. Build scripts only: **no public API or behaviour change.**
+
+---
 ## [3.37.0] - 2026-12-26
 
 ### Changed
