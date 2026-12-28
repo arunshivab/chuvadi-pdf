@@ -5,6 +5,7 @@
 // Token-to-value decoding shared by the content-stream walker.
 
 using System;
+using System.Collections.Generic;
 using System.Text;
 using Chuvadi.Pdf.Primitives;
 
@@ -65,4 +66,46 @@ internal static class ContentStrings
         }
     }
 
+    /// <summary>
+    /// The /ActualText of the inline property list among a BDC's operand tokens
+    /// (PDF 32000-1:2008 §14.9.4), or null when there is none.
+    /// </summary>
+    internal static string? InlineActualText(List<PdfToken> operands)
+    {
+        int depth = 0;
+        bool isKey = false;
+        for (int i = 0; i < operands.Count; i++)
+        {
+            PdfToken token = operands[i];
+            if (token.Type is PdfTokenType.DictionaryStart or PdfTokenType.ArrayStart)
+            {
+                depth++;
+                isKey = depth == 1;
+                continue;
+            }
+
+            if (token.Type is PdfTokenType.DictionaryEnd or PdfTokenType.ArrayEnd)
+            {
+                depth--;
+                isKey = depth == 1;
+                continue;
+            }
+
+            if (depth != 1)
+            {
+                continue;
+            }
+
+            // Keys and values alternate at this level.
+            if (isKey && ExtractName(token) == "ActualText" && i + 1 < operands.Count
+                && operands[i + 1].Type is (PdfTokenType.LiteralString or PdfTokenType.HexString))
+            {
+                return new PdfString(ExtractStringBytes(operands[i + 1])).ToTextString();
+            }
+
+            isKey = !isKey;
+        }
+
+        return null;
+    }
 }

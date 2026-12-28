@@ -16,7 +16,7 @@ for everyone rather than convenient for one app.
 ## What ships
 
 The library is **35 packable `src/` projects** — 34 modules plus the
-`Chuvadi.Pdf` meta-package. (`Chuvadi.Pdf.Fonts.Cjk` is held out of 3.37.1 —
+`Chuvadi.Pdf` meta-package. (`Chuvadi.Pdf.Fonts.Cjk` is held out of 3.38.0 —
 `IsPackable=false` — because it bundles no faces yet; the
 `RenderOptions.CjkFallbackFont` API ships in `Chuvadi.Pdf.Fonts.Rendering`, and
 consumers supply their own `FallbackFont` until the subset faces are added.) Each
@@ -54,7 +54,7 @@ One version for the whole library (mono-versioning). All packages are stamped
 with the same `-p:Version=x.y.z`, which makes the inter-package dependency
 versions line up automatically (a `ProjectReference` becomes a package
 dependency at the same version). This matches the `git tag vX.Y.Z` release flow.
-The current released version is **3.37.1**.
+The current released version is **3.38.0**.
 
 ## Release checklist (every release)
 
@@ -85,18 +85,19 @@ that slipped in before the pack.
 
 ```powershell
 # 1. Tag the merged main commit with a signed, annotated tag, and push it.
-git tag -s v3.37.1 -m "Chuvadi v3.37.1"
-git push origin v3.37.1
+git tag -s v3.38.0 -m "Chuvadi v3.38.0"
+git push origin v3.38.0
 
 # 2. Check out the tag (detached) and produce every package at that version.
 #    pack.ps1 cleans bin/obj, builds Release, runs the full test suite, then
 #    packs — so the .nupkg bytes come from the tagged commit, not the branch.
 #    Pass the previous release as the baseline so SDK package validation fails
-#    the pack on any unintended public API break (brand-new packages, which have
-#    no baseline, are exempt automatically — D-535).
-git checkout v3.37.1
-.\build\pack.ps1 -Version 3.37.1 -BaselineVersion 3.37.0 -BaselineDir C:\Users\aruns\Documents\local-nuget
-#    -> artifacts\nupkg\*.nupkg   (all packages at 3.37.1)
+#    the pack on any unintended public API break. A brand-new package has no
+#    baseline and is exempt only while it is listed in both $brandNewPackages
+#    (build\pack.ps1) and Directory.Build.props (D-1029).
+git checkout v3.38.0
+.\build\pack.ps1 -Version 3.38.0 -BaselineVersion 3.37.1 -BaselineDir C:\Users\aruns\Documents\local-nuget
+#    -> artifacts\nupkg\*.nupkg   (all packages at 3.38.0)
 
 # 3. Publish by FLAT-COPYING the .nupkg files into each local feed.
 #    Do NOT use `dotnet nuget push` for the local feeds — it creates a

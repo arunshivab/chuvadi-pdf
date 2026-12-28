@@ -481,6 +481,13 @@ foreach (PageRedactionReport page in report.Pages)
 }
 ```
 
+Some files don't state the widths of a font that isn't embedded. Each viewer then
+places its letters differently, so no single letter can be matched with a rectangle.
+Every text run a rectangle may touch is removed whole, which can be more than the
+rectangle covers. `PageRedactionReport.UncertainTextRunsRemoved` counts these runs
+(3.38.0), and a `PdfWarningKind.TextPositionUncertain` warning names the fonts. A
+pattern still removes just what it matches.
+
 ---
 
 ## 9. Watermarks
@@ -512,6 +519,38 @@ By default the watermark is centred on the unrotated MediaBox. Set
 `HeaderFooterOptions`) to centre it on the page as a viewer shows it: on the
 CropBox, with `RotationDegrees` measured from the upright view of a page
 that has `/Rotate`.
+
+### Page numbers
+
+`StampNumbering` gives the `{number}` token a start value, zero padding, a
+prefix and suffix, and a style. It works in headers and footers and in text
+stamps (3.38.0). `{page}` and `{total}` always describe the document itself.
+
+```csharp
+using Chuvadi.Pdf.Documents;
+using Chuvadi.Pdf.Operations;
+
+using PdfDocument doc = PdfDocument.Open("input.pdf");
+StampNumbering numbering = new StampNumbering { StartValue = 14 };
+
+// In a footer, upright on rotated pages.
+using FileStream footer = File.Create("footer.pdf");
+HeaderFooter.Apply(footer, doc, new HeaderFooterOptions
+{
+    Footer = new BandText(center: "Page {number}"),
+    Numbering = numbering,
+    PlaceInDisplaySpace = true,
+});
+
+// As a stamp at any of the twelve anchors.
+using FileStream stamped = File.Create("stamped.pdf");
+TextStamper.Apply(stamped, doc, "{number}", new TextStampOptions
+{
+    Anchor = StampAnchor.BottomRight,
+    Numbering = numbering,
+    PlaceInDisplaySpace = true,
+});
+```
 
 ---
 
@@ -919,6 +958,7 @@ named here.
 
 | Release | What changed | Earlier output |
 |---|---|---|
+| 3.38.0 | Redaction by rectangle removes whole text runs whose letters the file gives no widths for, and reports them; `RedactionVerifier.Verify` lists the pages it cannot be sure of in `UncertainPages`, and `IsClean` is then false | none (security fix) |
 | 3.35.0 | Raster: fonts without hinting programs are drawn unhinted; light hinting no longer bends glyphs | `AutohintUnhintedFonts = true` (autohinting only) |
 | 3.35.0 | Raster: transparency groups whose alpha, blend mode or soft mask covers several objects are composited as a whole; knockout groups knock out; Hue, Saturation, Color and Luminosity blend modes are drawn | none |
 | 3.35.0 | Raster: a page with a blend mode other than Normal, Multiply or Darken blends over a transparent page, not white paper; text with a fill or stroke pattern paints the pattern | none (fixes) |

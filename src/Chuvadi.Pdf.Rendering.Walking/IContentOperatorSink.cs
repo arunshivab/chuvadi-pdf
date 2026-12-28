@@ -401,6 +401,14 @@ internal interface IContentOperatorSink
     {
     }
 
+    /// <summary>
+    /// BDC / BMC with the /ActualText of an inline property list
+    /// (PDF 32000-1:2008 §14.9.4), or null when there is none. A sink that does
+    /// not read replacement text gets the two-argument call.
+    /// </summary>
+    void BeginMarkedContent(string tag, string? propertyName, string? inlineActualText) =>
+        BeginMarkedContent(tag, propertyName);
+
     /// <summary>EMC — end the most recently begun marked-content sequence.</summary>
     void EndMarkedContent()
     {

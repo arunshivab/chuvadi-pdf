@@ -38,7 +38,7 @@ Character offset within the page's logical concatenated text.
 int Length
 ```
 
-Match length in characters.
+Match length in characters. Since 3.38.0, when a phrase's characters do not stand together in the page's text (down a column, say), this is how many there are, and only `BoundingBoxes` tells where they all stand.
 
 ### `BoundingBoxes`
 

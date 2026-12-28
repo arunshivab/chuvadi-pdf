@@ -9,9 +9,11 @@ namespace Chuvadi.Pdf.Operations;
 /// <summary>
 /// Describes a running numbering sequence for the <c>{number}</c> stamp token:
 /// a free prefix and suffix, a start value, an optional zero-pad width, a
-/// <see cref="NumberingFormat"/> style, and first-page handling. Used with the
-/// <see cref="TextStamper"/> numbering overload to produce Bates-style labels
-/// such as <c>BATES-000123</c> in a single stamp pass.
+/// <see cref="NumberingFormat"/> style, and first-page handling. Used with
+/// <see cref="TextStampOptions.Numbering"/>, <see cref="HeaderFooterOptions.Numbering"/>,
+/// <see cref="StampPipeline.AddPageNumbers"/> and the <see cref="TextStamper"/>
+/// numbering overload to produce page numbers from any start value, or
+/// Bates-style labels such as <c>BATES-000123</c>, in a single stamp pass.
 /// </summary>
 public sealed class StampNumbering
 {

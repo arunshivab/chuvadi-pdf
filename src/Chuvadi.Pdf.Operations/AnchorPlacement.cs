@@ -20,6 +20,46 @@ internal static class AnchorPlacement
     // text within the top/bottom margins so the glyphs sit inside the band.
     private const double AscentFraction = 0.72;
 
+    /// <summary>
+    /// Places the text on <paramref name="page"/>: on the unrotated MediaBox, or
+    /// with <paramref name="inDisplaySpace"/> (3.38.0, D-1029) on the page as a
+    /// viewer shows it, upright after its <c>/Rotate</c>.
+    /// </summary>
+    internal static Transform ComputePlacement(
+        StampAnchor anchor,
+        PdfPage page,
+        bool inDisplaySpace,
+        double textWidth,
+        double fontSize,
+        double marginX,
+        double marginY)
+    {
+        (PdfRectangle box, Transform? toUser) = Frame(page, inDisplaySpace);
+        Transform placement = ComputePlacement(anchor, box, textWidth, fontSize, marginX, marginY);
+        return toUser is Transform displayToUser ? placement.Multiply(displayToUser) : placement;
+    }
+
+    /// <summary>
+    /// The box a mark is laid out in, and the transform from that box's space to
+    /// user space: the unrotated MediaBox and no transform, or with
+    /// <paramref name="inDisplaySpace"/> the shown page with its lower left corner
+    /// at the origin and its display transform.
+    /// </summary>
+    internal static (PdfRectangle Box, Transform? ToUser) Frame(PdfPage page, bool inDisplaySpace)
+    {
+        if (!inDisplaySpace)
+        {
+            return (page.MediaBox, null);
+        }
+
+        PdfRectangle shown = page.GetDisplayBox(PdfDisplayBox.CropBox);
+        int rotation = (((page.Rotate - (page.Rotate % 90)) % 360) + 360) % 360;
+        PdfRectangle box = rotation is 90 or 270
+            ? new PdfRectangle(0, 0, shown.Height, shown.Width)
+            : new PdfRectangle(0, 0, shown.Width, shown.Height);
+        return (box, page.GetDisplayTransform(PdfDisplayBox.CropBox));
+    }
+
     internal static Transform ComputePlacement(
         StampAnchor anchor,
         PdfRectangle mediaBox,

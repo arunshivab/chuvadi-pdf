@@ -264,6 +264,10 @@ public sealed class TextOp : RenderOp
     public override RenderOpKind Kind => RenderOpKind.Text;
 
 
+    // The /ActualText this text is shown inside; set only in a list built for
+    // search (DisplayListBuilder.BuildForSearch).
+    internal ActualTextSpan? ActualText { get; set; }
+
     /// <summary>Font resource name as declared in /Resources/Font.</summary>
     public required string FontKey { get; init; }
 

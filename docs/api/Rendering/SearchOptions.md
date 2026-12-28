@@ -24,7 +24,7 @@ Match case-sensitively. Default false.
 bool WholeWord
 ```
 
-Require whole-word matches. Default false.
+Require whole-word matches. Default false. A word is a run of letters and digits with their combining marks, such as Tamil and Hindi vowel signs (since 3.38.0).
 
 ### `PageRangeStart`
 

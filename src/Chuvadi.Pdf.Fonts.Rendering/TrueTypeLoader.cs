@@ -1360,6 +1360,7 @@ public sealed class TrueTypeLoader
     // ── Composite glyph ───────────────────────────────────────────────────
 
     private const int MaxCompositeDepth = 8;
+    private const int ScaledComponentOffset = 0x0800;
 
     private Path BuildCompositeGlyph(uint offset, int depth)
     {
@@ -1403,24 +1404,38 @@ public sealed class TrueTypeLoader
                 pos += argsAreWords ? 4u : 2u;
             }
 
-            // Skip scale/matrix data
+            // The part's own scale, mirroring or turn (F2Dot14 values): a font
+            // often makes ")" by turning "(". Skipped before 3.38.0 (D-1050).
+            (double Xx, double Xy, double Yx, double Yy) matrix = (1, 0, 0, 1);
             if (hasScale)
             {
+                matrix.Xx = matrix.Yy = ReadInt16(pos) / 16384.0;
                 pos += 2;
             }
             else if (hasXYScale)
             {
+                matrix.Xx = ReadInt16(pos) / 16384.0;
+                matrix.Yy = ReadInt16(pos + 2) / 16384.0;
                 pos += 4;
             }
             else if (has2x2)
             {
+                matrix = (ReadInt16(pos) / 16384.0, ReadInt16(pos + 2) / 16384.0,
+                    ReadInt16(pos + 4) / 16384.0, ReadInt16(pos + 6) / 16384.0);
                 pos += 8;
+            }
+
+            // The offset is not scaled unless the part says so.
+            if ((componentFlags & ScaledComponentOffset) != 0)
+            {
+                dx *= Math.Sqrt((matrix.Xx * matrix.Xx) + (matrix.Xy * matrix.Xy));
+                dy *= Math.Sqrt((matrix.Yx * matrix.Yx) + (matrix.Yy * matrix.Yy));
             }
 
             if (componentGlyphId >= 0 && componentGlyphId < _numGlyphs && depth < MaxCompositeDepth)
             {
                 Path componentPath = BuildGlyphPath(componentGlyphId, depth + 1);
-                AppendTranslatedPath(composite, componentPath, dx, dy);
+                AppendComponent(composite, componentPath, matrix, dx, dy);
             }
 
             if (!moreComponents)
@@ -1432,25 +1447,29 @@ public sealed class TrueTypeLoader
         return composite;
     }
 
-    private static void AppendTranslatedPath(Path target, Path source, double dx, double dy)
+    // Adds a part: x' = Xx·x + Yx·y + dx, y' = Xy·x + Yy·y + dy.
+    private static void AppendComponent(
+        Path target, Path source, (double Xx, double Xy, double Yx, double Yy) matrix, double dx, double dy)
     {
+        PointF Place(PointF p) => new PointF(
+            (matrix.Xx * p.X) + (matrix.Yx * p.Y) + dx, (matrix.Xy * p.X) + (matrix.Yy * p.Y) + dy);
+
         foreach (PathSegment seg in source.Segments)
         {
             switch (seg.Kind)
             {
                 case PathSegmentKind.MoveTo:
-                    target.MoveTo(seg.P0.X + dx, seg.P0.Y + dy);
+                    PointF start = Place(seg.P0);
+                    target.MoveTo(start.X, start.Y);
                     break;
 
                 case PathSegmentKind.LineTo:
-                    target.LineTo(seg.P0.X + dx, seg.P0.Y + dy);
+                    PointF end = Place(seg.P0);
+                    target.LineTo(end.X, end.Y);
                     break;
 
                 case PathSegmentKind.CubicBezierTo:
-                    target.CubicBezierTo(
-                        new PointF(seg.P0.X + dx, seg.P0.Y + dy),
-                        new PointF(seg.P1.X + dx, seg.P1.Y + dy),
-                        new PointF(seg.P2.X + dx, seg.P2.Y + dy));
+                    target.CubicBezierTo(Place(seg.P0), Place(seg.P1), Place(seg.P2));
                     break;
 
                 case PathSegmentKind.ClosePath:

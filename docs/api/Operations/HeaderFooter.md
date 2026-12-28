@@ -2,7 +2,7 @@
 
 **Class** in `Chuvadi.Pdf.Operations` (Operations)
 
-Adds running headers and/or footers to a document, with three strategies for how the bands interact with existing content (see `PageContentFit`): overlay in the margins, always reserve-and-scale, or scale only when content intrudes. Header/footer text supports the same tokens as `TextStamper` (page numbers in several styles, file name/path, caller-supplied date/time, custom text), each with independent left/centre/ right segments.
+Adds running headers and/or footers to a document, with three strategies for how the bands interact with existing content (see `PageContentFit`): overlay in the margins, always reserve-and-scale, or scale only when content intrudes. Header/footer text supports the same tokens as `TextStamper` (page numbers in several styles, file name/path, caller-supplied date/time, custom text), each with independent left/centre/ right segments. Set `HeaderFooterOptions.Numbering` for a running `{number}` that starts at any value.
 
 ```csharp
 public static class HeaderFooter
@@ -63,7 +63,7 @@ __static__
 static string ResolveText(string template, int pageIndex, int totalPages, HeaderFooterOptions options)
 ```
 
-Substitutes header/footer tokens in a single template for one page, using the same context `Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, Chuvadi.Pdf.Operations.HeaderFooterOptions)` builds (1-based page number, total pages, `HeaderFooterOptions.FilePath` and `HeaderFooterOptions.Timestamp`).
+Substitutes header/footer tokens in a single template for one page, using the same context `Apply(System.IO.Stream, Chuvadi.Pdf.Documents.PdfDocument, Chuvadi.Pdf.Operations.HeaderFooterOptions)` builds (1-based page number, total pages, `HeaderFooterOptions.FilePath`, `HeaderFooterOptions.Timestamp` and, since 3.38.0, the `HeaderFooterOptions.Numbering` value for the page). On a page that the numbering skips, `{number}` is empty here, while `ResolveSegments` and `Apply` leave out the whole segment.
 
 **Parameters**
 

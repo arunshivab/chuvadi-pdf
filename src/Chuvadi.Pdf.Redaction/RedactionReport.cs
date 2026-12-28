@@ -130,6 +130,8 @@ public sealed class PageRedactionReport
         AnnotationsRemoved = counts.AnnotationsRemoved;
         FieldValuesCleared = counts.FieldValuesCleared;
         AlternateTextsRemoved = counts.AlternateTextsRemoved;
+        UncertainTextRunsRemoved = counts.UncertainRunsRemoved;
+        UncertainFonts = new List<string>(counts.UncertainFonts);
     }
 
     /// <summary>Gets the zero-based page index.</summary>
@@ -169,6 +171,22 @@ public sealed class PageRedactionReport
     /// content and in the structure tree.
     /// </summary>
     public int AlternateTextsRemoved { get; }
+
+    /// <summary>
+    /// Gets the number of text runs (one text-showing operator each) removed whole
+    /// because the file does not state the widths of the characters (3.38.0): a
+    /// font that is not embedded, is not one of the standard 14 and has no
+    /// <c>/Widths</c>, or a code outside them. Where a viewer draws such text, and
+    /// what follows it on the same line, depends on the font it stands in with, so
+    /// a run that a rectangle may touch is removed whole: this may be more than
+    /// the rectangle covers, and <see cref="GlyphsRemoved"/> counts all of it. A
+    /// <see cref="Chuvadi.Pdf.Primitives.PdfWarningKind.TextPositionUncertain"/>
+    /// warning is given too. Pattern matches are found by their text and are
+    /// removed exactly.
+    /// </summary>
+    public int UncertainTextRunsRemoved { get; }
+
+    internal IReadOnlyList<string> UncertainFonts { get; }
 }
 
 /// <summary>Mutable counters for one page while it is redacted.</summary>
@@ -190,6 +208,10 @@ internal sealed class RedactCounts
 
     internal int AlternateTextsRemoved { get; set; }
 
+    internal int UncertainRunsRemoved { get; set; }
+
+    internal SortedSet<string> UncertainFonts { get; } = new SortedSet<string>(StringComparer.Ordinal);
+
     // RED-07 (3.37.0): whether any drawn content (glyphs, images or paths) was
     // removed — used to decide whether redacting a shared form is worth warning
     // about. Field, annotation and alternate-text counts are page-level, not
@@ -208,5 +230,12 @@ internal sealed class RedactCounts
         AnnotationsRemoved += other.AnnotationsRemoved;
         FieldValuesCleared += other.FieldValuesCleared;
         AlternateTextsRemoved += other.AlternateTextsRemoved;
+        AddUncertain(other);
+    }
+
+    internal void AddUncertain(RedactCounts other)
+    {
+        UncertainRunsRemoved += other.UncertainRunsRemoved;
+        UncertainFonts.UnionWith(other.UncertainFonts);
     }
 }

@@ -50,10 +50,11 @@ public sealed class WatermarkFontEmbeddingTests
     {
         (string content, string resourceName) = WatermarkContentStream();
 
-        // The text is shaped, so it is drawn as per-glyph Identity-H hex shows
-        // against the embedded face's resource, not a single literal string.
+        // The text is shaped, so it is drawn as Identity-H hex glyph ids against
+        // the embedded face's resource, not a single literal string. Since 3.38.0
+        // (D-1036) a run is one string: Tj, or TJ when the shaper moved a glyph.
         content.Should().Contain("/" + resourceName);
-        content.Should().MatchRegex("<[0-9A-Fa-f]{4,}> Tj");
+        content.Should().MatchRegex(@"(<([0-9A-Fa-f]{4})+> Tj|\[<([0-9A-Fa-f]{4})+>[^\]]*\] TJ)");
         content.Should().NotContain("(DRAFT");
     }
 

@@ -18,8 +18,8 @@ namespace Chuvadi.Pdf.Operations;
 /// <item><c>{total}</c> — total page count.</item>
 /// <item><c>{filename}</c> — source file name without directory path.</item>
 /// <item><c>{filepath}</c> — full source file path as supplied.</item>
-/// <item><c>{number}</c> — styled running number (Bates) supplied via the
-/// <see cref="TextStamper"/> numbering overload; empty when none is supplied.</item>
+/// <item><c>{number}</c> — styled running number (Bates) supplied via a
+/// <see cref="StampNumbering"/>; empty when none is supplied.</item>
 /// <item><c>{date:FORMAT}</c>, <c>{time:FORMAT}</c>, <c>{datetime:FORMAT}</c> —
 /// the caller-supplied timestamp formatted with a .NET format string.</item>
 /// </list>
@@ -138,6 +138,46 @@ public static class StampTokens
         }
 
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Returns whether <paramref name="template"/> contains the <c>{number}</c>
+    /// token, read the way <see cref="Resolve"/> reads it (an escaped brace
+    /// starts no token).
+    /// </summary>
+    internal static bool UsesNumber(string template)
+    {
+        int i = 0;
+        while (i < template.Length)
+        {
+            if (template[i] != '{')
+            {
+                i++;
+                continue;
+            }
+
+            if (i + 1 < template.Length && template[i + 1] == '{')
+            {
+                i += 2;
+                continue;
+            }
+
+            int close = template.IndexOf('}', i + 1);
+            if (close < 0)
+            {
+                return false;
+            }
+
+            string token = template.Substring(i + 1, close - i - 1);
+            if (token == "number" || token.StartsWith("number:", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            i = close + 1;
+        }
+
+        return false;
     }
 
     private static string ResolveToken(string token, StampContext context)

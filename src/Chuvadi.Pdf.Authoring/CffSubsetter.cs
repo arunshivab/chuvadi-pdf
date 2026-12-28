@@ -7,7 +7,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
+using Chuvadi.Pdf.Fonts.Rendering;
+using Chuvadi.Pdf.Graphics;
 
 namespace Chuvadi.Pdf.Authoring;
 
@@ -40,6 +43,7 @@ internal static class CffSubsetter
     private const int OpCharStrings = 17;
     private const int OpPrivate = 18;
     private const int OpSubrs = 19;
+    private const int OpNominalWidth = 21;
     private const int OpSyntheticBase = 0x0C14;
     private const int OpRos = 0x0C1E;
     private const int OpCidFontVersion = 0x0C1F;
@@ -93,13 +97,23 @@ internal static class CffSubsetter
     /// is always kept) and returns a CID-keyed CFF program.
     /// </summary>
     /// <exception cref="InvalidDataException">The CFF data is malformed or not CFF version 1.</exception>
-    internal static byte[] Subset(byte[] cff, IReadOnlySet<int> usedGlyphs)
+    internal static byte[] Subset(byte[] cff, IReadOnlySet<int> usedGlyphs) =>
+        Subset(cff, usedGlyphs, new SortedDictionary<int, ExtraGlyph>(), 1000);
+
+    /// <summary>
+    /// As the two-argument overload. Each entry of <paramref name="extra"/> (a CID
+    /// above the font's glyph ids) adds a glyph under that CID, drawn from used
+    /// glyphs; its offsets and advance are in units of <paramref name="unitsPerEm"/>.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The CFF data is malformed or not CFF version 1.</exception>
+    internal static byte[] Subset(
+        byte[] cff, IReadOnlySet<int> usedGlyphs, SortedDictionary<int, ExtraGlyph> extra, int unitsPerEm)
     {
         ArgumentNullException.ThrowIfNull(cff);
         ArgumentNullException.ThrowIfNull(usedGlyphs);
         try
         {
-            return SubsetCore(cff, usedGlyphs);
+            return SubsetCore(cff, usedGlyphs, extra, unitsPerEm);
         }
         catch (Exception ex) when (ex is IndexOutOfRangeException or ArgumentOutOfRangeException or ArgumentException)
         {
@@ -107,7 +121,8 @@ internal static class CffSubsetter
         }
     }
 
-    private static byte[] SubsetCore(byte[] cff, IReadOnlySet<int> usedGlyphs)
+    private static byte[] SubsetCore(
+        byte[] cff, IReadOnlySet<int> usedGlyphs, SortedDictionary<int, ExtraGlyph> extra, int unitsPerEm)
     {
         if (cff.Length < 4 || cff[0] != 1)
         {
@@ -213,7 +228,7 @@ internal static class CffSubsetter
             }
         }
 
-        WriteInt(topDict, numGlyphs);
+        WriteInt(topDict, extra.Count == 0 ? numGlyphs : Math.Max(numGlyphs, extra.Keys.Last() + 1));
         WriteOp(topDict, OpCidCount);
         int charsetPatch = (int)topDict.Length;
         WriteFixedInt(topDict, 0);
@@ -241,7 +256,10 @@ internal static class CffSubsetter
             }
         }
 
-        byte[] charset = BuildCharset(kept);
+        // Extra CIDs follow in order, each with the font dictionary of its first part.
+        List<int> cids = [.. kept, .. extra.Keys];
+        kept.AddRange(extra.Values.Select(glyph => glyph.Parts[0].Glyph));
+        byte[] charset = BuildCharset(cids);
         byte[] keptFds = new byte[kept.Count];
         List<byte[]> glyphs = new List<byte[]>(kept.Count);
         for (int k = 0; k < kept.Count; k++)
@@ -249,6 +267,21 @@ internal static class CffSubsetter
             int gid = kept[k];
             keptFds[k] = fdOfGlyph[gid];
             glyphs.Add(cff.AsSpan(charStrings.Start(gid), charStrings.Length(gid)).ToArray());
+        }
+
+        if (extra.Values.Any(glyph => glyph.Parts.Count > 1))
+        {
+            CffLoader outlines = new CffLoader(cff);
+            int at = kept.Count - extra.Count;
+            foreach (ExtraGlyph glyph in extra.Values)
+            {
+                if (glyph.Parts.Count > 1)
+                {
+                    glyphs[at] = Compose(outlines, glyph, outlines.UnitsPerEm / (double)unitsPerEm, fontDicts[keptFds[at]].NominalWidth);
+                }
+
+                at++;
+            }
         }
 
         byte[] fdSelect = BuildFdSelect(keptFds);
@@ -309,6 +342,80 @@ internal static class CffSubsetter
         return output.ToArray();
     }
 
+    // A Type 2 charstring that draws the parts' outlines at their offsets. CFF has
+    // no composite glyphs, so the outlines are written out.
+    private static byte[] Compose(CffLoader outlines, ExtraGlyph extra, double scale, double nominalWidth)
+    {
+        const int RLineTo = 5;
+        const int RrCurveTo = 8;
+        const int EndChar = 14;
+        const int RMoveTo = 21;
+
+        using MemoryStream charString = new MemoryStream();
+        int x = 0;
+        int y = 0;
+
+        // The advance comes first, before the first operator's operands.
+        WriteFixed(charString, ToFixed((extra.Advance * scale) - nominalWidth));
+        foreach (ExtraGlyphPart part in extra.Parts)
+        {
+            foreach (PathSegment segment in outlines.GetGlyphOutline(part.Glyph).Outline.Segments)
+            {
+                switch (segment.Kind)
+                {
+                    case PathSegmentKind.MoveTo:
+                        Step(part, segment.P0);
+                        charString.WriteByte(RMoveTo);
+                        break;
+
+                    case PathSegmentKind.LineTo:
+                        Step(part, segment.P0);
+                        charString.WriteByte(RLineTo);
+                        break;
+
+                    case PathSegmentKind.CubicBezierTo:
+                        Step(part, segment.P0);
+                        Step(part, segment.P1);
+                        Step(part, segment.P2);
+                        charString.WriteByte(RrCurveTo);
+                        break;
+                }
+            }
+        }
+
+        charString.WriteByte(EndChar);
+        return charString.ToArray();
+
+        // Operands are distances from the last point, in 16.16 fixed point.
+        void Step(ExtraGlyphPart part, PointF point)
+        {
+            int toX = ToFixed((part.X * scale) + point.X);
+            int toY = ToFixed((part.Y * scale) + point.Y);
+            WriteFixed(charString, toX - x);
+            WriteFixed(charString, toY - y);
+            (x, y) = (toX, toY);
+        }
+    }
+
+    private static int ToFixed(double value) => (int)Math.Round(value * 65536);
+
+    private static void WriteFixed(MemoryStream output, int value)
+    {
+        int whole = value >> 16;
+        if ((value & 0xFFFF) != 0)
+        {
+            output.Write([255, (byte)(value >> 24), (byte)(value >> 16), (byte)(value >> 8), (byte)value]);
+        }
+        else if (whole is >= -107 and <= 107)
+        {
+            output.WriteByte((byte)(whole + 139));
+        }
+        else
+        {
+            output.Write([28, (byte)(whole >> 8), (byte)whole]);
+        }
+    }
+
     // Top DICT operators that the rewrite replaces or drops.
     private static bool IsStructuralTopOp(int op) => op switch
     {
@@ -349,6 +456,7 @@ internal static class CffSubsetter
         List<DictEntry> privEntries = ParseDict(cff, privOffset, privSize);
         List<(int, int)> privKept = new List<(int, int)>();
         byte[]? localSubrs = null;
+        double nominalWidth = Find(privEntries, OpNominalWidth) is { Values.Count: > 0 } nominal ? nominal.Values[0] : 0;
         foreach (DictEntry e in privEntries)
         {
             if (e.Op == OpSubrs)
@@ -363,7 +471,7 @@ internal static class CffSubsetter
             }
         }
 
-        return new FontDict(kept, privKept, localSubrs) { Source = cff };
+        return new FontDict(kept, privKept, localSubrs) { Source = cff, NominalWidth = nominalWidth };
     }
 
     private static List<byte[]> BuildFdDicts(byte[] cff, List<FontDict> fontDicts, int[] privateOffsets)
@@ -677,8 +785,10 @@ internal static class CffSubsetter
 
         internal byte[]? Source { get; init; }
 
+        internal double NominalWidth { get; init; }
+
         internal FontDict WithLocalSubrs(byte[]? localSubrs) =>
-            new FontDict(Entries, PrivateEntries, localSubrs) { Source = Source };
+            new FontDict(Entries, PrivateEntries, localSubrs) { Source = Source, NominalWidth = NominalWidth };
     }
 
     // Which global and local subroutines the kept glyphs reach, found by

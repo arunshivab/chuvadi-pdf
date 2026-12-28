@@ -128,6 +128,22 @@ public sealed class HeaderFooterOptions
     public System.DateTimeOffset? Timestamp { get; init; }
 
     /// <summary>
+    /// Gets or initialises the running number for the <c>{number}</c> token, or
+    /// null (the default) for none (3.38.0, D-1029). It sets the start value,
+    /// zero padding, prefix, suffix, style (arabic, roman, letters) and whether
+    /// the first page is numbered. <c>{page}</c> and <c>{total}</c> are not
+    /// affected.
+    /// </summary>
+    /// <remarks>
+    /// On a page the numbering skips (<see cref="StampNumbering.FirstPage"/>), the
+    /// segments that use <c>{number}</c> are left out; the others are still
+    /// drawn. The sequence counts every page of the document, including pages
+    /// not in <see cref="PageIndices"/>. Without a numbering, <c>{number}</c>
+    /// is replaced by nothing.
+    /// </remarks>
+    public StampNumbering? Numbering { get; init; }
+
+    /// <summary>
     /// Gets or initialises whether the bands are placed on the page as a viewer
     /// shows it (3.34.0, D-335): inside the shown box (the CropBox intersected
     /// with the MediaBox) and upright after the page's <c>/Rotate</c>, so the
@@ -135,6 +151,7 @@ public sealed class HeaderFooterOptions
     /// historical placement on the unrotated MediaBox. With this set,
     /// <see cref="HeaderFooter.ResolveSegments"/> gives positions in display
     /// space (see <see cref="Chuvadi.Pdf.Documents.PdfPage.GetDisplayTransform"/>).
+    /// Since 3.38.0 <see cref="StampPipeline.AddHeaderFooter"/> honours it too.
     /// </summary>
     public bool PlaceInDisplaySpace { get; init; }
 

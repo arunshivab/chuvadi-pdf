@@ -167,7 +167,9 @@ public static class Redactor
 
         if (options.Patterns.Count == 0)
         {
-            return ApplyCore(output, document, options, null);
+            RedactionReport drawn = ApplyCore(output, document, options, null);
+            WarnOfUncertainRuns(drawn);
+            return drawn;
         }
 
         // Pattern matches found across operators, forms, Type 3 glyphs and
@@ -226,6 +228,7 @@ public static class Redactor
 
                 buffer.Position = 0;
                 buffer.CopyTo(output);
+                WarnOfUncertainRuns(report);
                 return report;
             }
 
@@ -248,6 +251,46 @@ public static class Redactor
                 throw new RedactionException(DescribeSurvivors(survivors));
             }
         }
+    }
+
+    // 3.38.0 (D-1114): one warning per page that lost whole text runs because the
+    // file does not state where their glyphs are. The text itself is not repeated.
+    private static void WarnOfUncertainRuns(RedactionReport report)
+    {
+        foreach (PageRedactionReport page in report.Pages)
+        {
+            if (page.UncertainTextRunsRemoved > 0)
+            {
+                PdfWorkScope.ReportWarning(new PdfWarning(
+                    PdfWarningKind.TextPositionUncertain,
+                    page.PageIndex + 1,
+                    "font /" + string.Join(", /", page.UncertainFonts),
+                    "The file does not state the widths of its characters, so where this text is drawn depends on the viewer; "
+                    + page.UncertainTextRunsRemoved.ToString(CultureInfo.InvariantCulture)
+                    + " whole text run(s) that a redaction rectangle may touch were removed, which may be more than the rectangle covers."));
+            }
+        }
+    }
+
+    // 3.38.0 (D-1114): the pages of a document where text whose position the file
+    // does not settle may be inside a rectangle, found with the rules the
+    // redactor removes it by. Nothing is written or changed.
+    internal static List<int> FindUncertainText(PdfDocument document, List<RedactionRect> rectangles)
+    {
+        using PdfWorkScope scope = PdfWorkScope.Enter(document.Objects.Limits, onWarning: _ => { });
+        RedactionReport report = ApplyCore(
+            Stream.Null, document,
+            new RedactionOptions { Rectangles = rectangles, DrawOverlay = false, AllowSignatureInvalidation = true }, null);
+        List<int> pages = new List<int>();
+        foreach (PageRedactionReport page in report.Pages)
+        {
+            if (page.UncertainTextRunsRemoved > 0)
+            {
+                pages.Add(page.PageIndex);
+            }
+        }
+
+        return pages;
     }
 
     private static Dictionary<int, PatternLocator.PageMatches> LocatePatterns(PdfDocument document, IList<PatternRule> patterns)
@@ -455,7 +498,13 @@ public static class Redactor
                 List<PatternRule> pagePatterns = PageApplicablePatterns(options.Patterns, pageIndex);
 
                 PdfPage page = document.Pages[pageIndex];
-                work.Add(new RedactionWork(pageId, page, rects, replacements, pagePatterns));
+                int drawnCount = 0;
+                foreach (RedactionRect rect in options.Rectangles)
+                {
+                    drawnCount += rect.PageIndex == pageIndex ? 1 : 0;
+                }
+
+                work.Add(new RedactionWork(pageId, page, rects, replacements, pagePatterns, drawnCount));
                 workPages.Add(pageIndex);
             }
 
@@ -498,7 +547,7 @@ public static class Redactor
                 }
 
                 CollectForms(
-                    originals[i], PageContexts(work[i].Rects, work[i].Replacements), run,
+                    originals[i], PageContexts(work[i].Rects, work[i].Replacements, work[i].DrawnCount), run,
                     work[i].Page.Resources, new HashSet<int>(), 0);
 
                 foreach (KeyValuePair<int, List<RedactContext>> invocation in run.FormInvocations)
@@ -552,7 +601,7 @@ public static class Redactor
                     PdfWorkScope.ThrowIfCancellationRequested();
                     (byte[] Bytes, List<RectangleF> OverlayBoxes, HashSet<int> RedactedMcids) rewritten =
                         RewriteContent(
-                            originals[i], PageContexts(work[i].Rects, work[i].Replacements), run,
+                            originals[i], PageContexts(work[i].Rects, work[i].Replacements, work[i].DrawnCount), run,
                             work[i].Page.Resources, work[i].Patterns, blankedImages[i], patternUses[i], counts[i]);
                     redactedBytes[i] = rewritten.Bytes;
                     redactedMcids[i] = rewritten.RedactedMcids;
@@ -574,7 +623,7 @@ public static class Redactor
                 {
                     (byte[] Bytes, List<RectangleF> OverlayBoxes, HashSet<int> RedactedMcids) rewritten =
                         RewriteContent(
-                            originals[i], PageContexts(work[i].Rects, work[i].Replacements), run,
+                            originals[i], PageContexts(work[i].Rects, work[i].Replacements, work[i].DrawnCount), run,
                             work[i].Page.Resources, work[i].Patterns, blankedImages[i], patternUses[i], counts[i]);
                     redactedBytes[i] = rewritten.Bytes;
                     redactedMcids[i] = rewritten.RedactedMcids;
@@ -653,8 +702,9 @@ public static class Redactor
                     WithdrawShown(patternUses[i], annotRect, null);
                 }
 
+                run.CellCounts = counts[i];
                 RedactPatternCells(
-                    modifiedPages[i], work[i].Page.Resources, PageContexts(work[i].Rects, work[i].Replacements),
+                    modifiedPages[i], work[i].Page.Resources, PageContexts(work[i].Rects, work[i].Replacements, work[i].DrawnCount),
                     patternUses[i], run, allObjects, ref nextObjectNum, orphanImageCandidates, 0, visible);
             }
 
@@ -667,6 +717,7 @@ public static class Redactor
                 AddBlankedImages(form.Value.Dict, formResources, form.Value.Images, run, allObjects, ref nextObjectNum);
                 if (form.Value.Dict.ContainsKey(PdfName.Resources))
                 {
+                    run.CellCounts = formPages.TryGetValue(form.Key, out int formPage) ? counts[formPage] : null;
                     RedactPatternCells(
                         form.Value.Dict, formResources, run.FormInvocations[form.Key], form.Value.Uses,
                         run, allObjects, ref nextObjectNum, orphanImageCandidates, 0, null);
@@ -913,14 +964,18 @@ public static class Redactor
     {
         public RedactionWork(
             PdfObjectId pageId, PdfPage page, List<RectangleF> rects, List<string?> replacements,
-            IReadOnlyList<PatternRule> patterns)
+            IReadOnlyList<PatternRule> patterns, int drawnCount)
         {
             PageId = pageId;
             Page = page;
             Rects = rects;
             Replacements = replacements;
             Patterns = patterns;
+            DrawnCount = drawnCount;
         }
+
+        // The caller's own rectangles come first in Rects.
+        public int DrawnCount { get; }
 
         public PdfObjectId PageId { get; }
 
@@ -2435,7 +2490,7 @@ public static class Redactor
                         (double qx0, double qy0, double qx1, double qy1) = MappedBounds(copy, cx0, cy0, cx1, cy1);
                         if (qx0 < r.X + r.Width && qx1 > r.X && qy0 < r.Y + r.Height && qy1 > r.Y)
                         {
-                            cellContexts.Add(new RedactContext(copy, new List<RectangleF> { r }, new List<string?>()));
+                            cellContexts.Add(new RedactContext(copy, new List<RectangleF> { r }, new List<string?>(), context.DrawnCount > 0 ? 1 : 0));
                         }
                     }
                 }
@@ -2468,9 +2523,11 @@ public static class Redactor
                 original = Array.Empty<byte>(); // undecodable cell: emptied (B15)
             }
 
+            RedactCounts cellCounts = new RedactCounts();
             content = RewriteContent(
                 original, cellContexts, run, cellResources, Array.Empty<PatternRule>(),
-                cellResources is not null ? images : null, nested).Bytes;
+                cellResources is not null ? images : null, nested, cellCounts).Bytes;
+            run.CellCounts?.AddUncertain(cellCounts);
         }
 
         PdfDictionary newDict = new PdfDictionary();
@@ -3535,6 +3592,8 @@ public static class Redactor
             state.FontExtentUnknown = !IsKnownExtentFont(operands[^2], resources, store);
             state.GlyphWidths = BuildGlyphWidths(operands[^2], resources, store);
             state.Font = BuildFont(operands[^2], resources, store, state.FontCache);
+            state.FontName = operands[^2].Type == PdfTokenType.Name ? DecodeNameText(operands[^2].RawText) : string.Empty;
+            state.WidthDoubt = BuildWidthDoubt(state, resources, store);
         }
     }
 
@@ -3634,6 +3693,25 @@ public static class Redactor
         return result;
     }
 
+    // Which of the active font's widths the file does not state (3.38.0, D-1114).
+    private static WidthDoubt? BuildWidthDoubt(RedactState state, PdfDictionary? resources, PdfObjectStore store)
+    {
+        if (state.WidthDoubtCache.TryGetValue(state.FontName, out WidthDoubt? cached))
+        {
+            return cached;
+        }
+
+        PdfDictionary? font = resources is not null
+            && resources.TryGetValue(PdfName.Intern("Font"), out PdfPrimitive? fontsValue)
+            && store.Resolve(fontsValue) is PdfDictionary fonts
+            && fonts.TryGetValue(PdfName.Intern(state.FontName), out PdfPrimitive? entry)
+                ? store.Resolve(entry) as PdfDictionary
+                : null;
+        WidthDoubt? doubt = WidthDoubt.Of(font, state.Font, store);
+        state.WidthDoubtCache[state.FontName] = doubt;
+        return doubt;
+    }
+
     // Builds a per-byte-code width table (1/1000 em) for the font named by the
     // Tf operand: from the font's /Widths array when present, otherwise from the
     // Standard-14 metrics for a base-14 font. Returns null when widths are
@@ -3702,8 +3780,7 @@ public static class Redactor
             // advance. The position lives entirely in the text matrix; TextX is
             // the running advance from the line origin (0 at the new origin).
             state.TextMatrix = state.TextMatrix.Translate(tx, ty);
-            state.TextX = 0;
-            state.TextY = 0;
+            state.StartLine();
         }
     }
 
@@ -3734,8 +3811,7 @@ public static class Redactor
             ParseDouble(operands[b]), ParseDouble(operands[b + 1]),
             ParseDouble(operands[b + 2]), ParseDouble(operands[b + 3]),
             ParseDouble(operands[b + 4]), ParseDouble(operands[b + 5]));
-        state.TextX = 0;
-        state.TextY = 0;
+        state.StartLine();
     }
 
     // ── Text redaction decisions ──────────────────────────────────────────
@@ -4002,6 +4078,7 @@ public static class Redactor
                 glyphX1[i] = cursor + runWidth;
             }
 
+            NoteUnknownAdvance(state, runWidth);
             cursor += runWidth;
         }
         else
@@ -4033,6 +4110,8 @@ public static class Redactor
         // same line is measured from the correct position (PDF text positions
         // accumulate across Tj/TJ until the next line move resets TextX).
         state.TextX = cursor;
+
+        bool wholeRun = DropUncertainRun(text, glyphX0, glyphX1, drop, glyphReplacement, state, contexts);
 
         // Pattern (content) redaction: flag glyphs that fall within a text-pattern
         // match, independent of layout geometry. Then derive the drop summary.
@@ -4079,7 +4158,7 @@ public static class Redactor
             return false;
         }
 
-        if (allDropped && !anyReplacement)
+        if (allDropped && !anyReplacement && !wholeRun)
         {
             return true;
         }
@@ -4146,6 +4225,80 @@ public static class Redactor
         tj.Append("] TJ\n");
         byte[] bytes = Encoding.Latin1.GetBytes(tj.ToString());
         output.Write(bytes, 0, bytes.Length);
+        return true;
+    }
+
+    // 3.38.0 (D-1114): the largest error in a text position, in ems, that still
+    // leaves the glyph test sound (less than the narrowest letter). It allows for
+    // the few standard 14 characters whose code differs between encodings.
+    private const double CertainPositionEm = 0.2;
+
+    // Text of unknown length was shown: what follows on the line may start
+    // anywhere from where it began to twice its assumed length away.
+    private static void NoteUnknownAdvance(RedactState state, double assumed)
+    {
+        state.StartLess += Math.Abs(assumed);
+        state.StartMore += Math.Abs(assumed);
+    }
+
+    // 3.38.0 (D-1114), fail closed: when the file does not state the widths of the
+    // font (see WidthDoubt), a viewer takes them from the font it draws with, and
+    // the glyphs may sit elsewhere than worked out here, as may the text after them
+    // on the same line. No glyph can then be matched with a rectangle, so the whole
+    // run is removed when any part of it may be inside one the caller drew. A box
+    // made from a pattern match is on the positions worked out here and is exact.
+    // Moves the line's uncertainty on past the run. Returns whether it was removed.
+    private static bool DropUncertainRun(
+        string codes, double[] glyphX0, double[] glyphX1, bool[] drop, string?[] glyphReplacement,
+        RedactState state, IReadOnlyList<RedactContext> contexts)
+    {
+        WidthDoubt? doubt = state.WidthDoubt;
+        if ((doubt is null && state.StartLess <= 0 && state.StartMore <= 0) || state.Font is { IsVertical: true })
+        {
+            return false;
+        }
+
+        double scale = Math.Abs(state.FontSize * state.HorizontalScaling);
+        bool mirrored = state.HorizontalScaling < 0;
+        double less = state.StartLess;
+        double more = state.StartMore;
+        double low = double.PositiveInfinity;
+        double high = double.NegativeInfinity;
+        for (int i = 0; i < codes.Length; i++)
+        {
+            low = Math.Min(low, Math.Min(glyphX0[i], glyphX1[i]) - less);
+            high = Math.Max(high, Math.Max(glyphX0[i], glyphX1[i]) + more);
+            if (doubt is not null)
+            {
+                double narrower = doubt.Less(codes[i]) / 1000.0 * scale;
+                double wider = doubt.More(codes[i]) / 1000.0 * scale;
+                less += mirrored ? wider : narrower;
+                more += mirrored ? narrower : wider;
+            }
+
+            low = Math.Min(low, Math.Min(glyphX0[i], glyphX1[i]) - less);
+            high = Math.Max(high, Math.Max(glyphX0[i], glyphX1[i]) + more);
+        }
+
+        state.StartLess = less;
+        state.StartMore = more;
+        if (Math.Max(less, more) <= CertainPositionEm * scale
+            || !MatchCell(
+                low, RunInkBottom(state, codes) + state.TextRise, high, RunInkTop(state, codes) + state.TextRise,
+                state, state.TextMatrix, contexts, out string? replacement, drawnOnly: true))
+        {
+            return false;
+        }
+
+        Array.Fill(drop, true);
+        Array.Clear(glyphReplacement);
+        glyphReplacement[0] = replacement;
+        if (state.Counts is RedactCounts counts)
+        {
+            counts.UncertainRunsRemoved++;
+            counts.UncertainFonts.Add(state.FontName);
+        }
+
         return true;
     }
 
@@ -4318,6 +4471,7 @@ public static class Redactor
                 cursor - failColumnHalf, state.TextRise - runWidth, cursor + failColumnHalf, state.TextRise + band,
                 state, local, contexts, out _);
             state.TextX = cursor + runWidth;
+            NoteUnknownAdvance(state, runWidth);
             if (overlaps)
             {
                 if (state.Counts is RedactCounts failCounts)
@@ -4399,10 +4553,13 @@ public static class Redactor
         // show operator on the same line measures from the correct position.
         state.TextX = cursor;
 
+        string codes = new string(chars.ToArray());
+        bool wholeRun = DropUncertainRun(codes, glyphX0, glyphX1, drop, glyphReplacement, state, contexts);
+
         // Pattern (content) redaction: flag glyphs within a text-pattern match,
         // independent of layout geometry. Then derive the drop summary.
         bool[] patternDrop = new bool[n];
-        MarkPatternDrops(new string(chars.ToArray()), state, patternDrop);
+        MarkPatternDrops(codes, state, patternDrop);
         for (int i = 0; i < n; i++)
         {
             if (patternDrop[i])
@@ -4444,7 +4601,7 @@ public static class Redactor
             return false;
         }
 
-        if (allDropped && !anyReplacement)
+        if (allDropped && !anyReplacement && !wholeRun)
         {
             return true;
         }
@@ -4787,7 +4944,7 @@ public static class Redactor
     // vertical run is located and removed rather than left in the file.
     private static bool MatchCell(
         double x0, double y0, double x1, double y1, RedactState state, Transform local,
-        IReadOnlyList<RedactContext> contexts, out string? replacement)
+        IReadOnlyList<RedactContext> contexts, out string? replacement, bool drawnOnly = false)
     {
         replacement = null;
         for (int c = 0; c < contexts.Count; c++)
@@ -4796,7 +4953,7 @@ public static class Redactor
             foreach (Transform combined in TextFrames(local, state, context))
             {
                 RectangleF box = TransformedBox(combined, x0, y0, x1, y1);
-                for (int r = 0; r < context.Rects.Count; r++)
+                for (int r = 0; r < (drawnOnly ? context.DrawnCount : context.Rects.Count); r++)
                 {
                     if (!box.Intersect(context.Rects[r]).IsEmpty)
                     {
@@ -4846,6 +5003,14 @@ public static class Redactor
         sb.Append('(');
         foreach (char ch in value)
         {
+            // A reader takes a raw carriage return in a string for a line feed
+            // (7.3.4.2), which is another character code (D-1133).
+            if (ch == '\r')
+            {
+                sb.Append("\\r");
+                continue;
+            }
+
             if (ch == '\\' || ch == '(' || ch == ')')
             {
                 sb.Append('\\');
@@ -4901,11 +5066,11 @@ public static class Redactor
 
     // Wraps a page's rectangles as a single identity-placed redaction context.
     private static List<RedactContext> PageContexts(
-        List<RectangleF> rects, List<string?> replacements)
+        List<RectangleF> rects, List<string?> replacements, int drawnCount)
     {
         return new List<RedactContext>
         {
-            new RedactContext(Transform.Identity, rects, replacements),
+            new RedactContext(Transform.Identity, rects, replacements, drawnCount),
         };
     }
 
@@ -5100,7 +5265,7 @@ public static class Redactor
         foreach (RedactContext ctx in contexts)
         {
             Transform baseCtm = formMatrix.Multiply(state.Ctm).Multiply(ctx.BaseCtm);
-            formContexts.Add(new RedactContext(baseCtm, ctx.Rects, ctx.Replacements));
+            formContexts.Add(new RedactContext(baseCtm, ctx.Rects, ctx.Replacements, ctx.DrawnCount));
         }
 
         lock (run.Sync)
@@ -8660,6 +8825,21 @@ internal sealed class RedactState
     // codes to Unicode for content-based pattern matching. Null when unknown.
     internal PdfFont? Font { get; set; }
 
+    // The active font's resource name, and which of its widths the file does not
+    // state (null: every one is stated).
+    internal string FontName { get; set; } = string.Empty;
+
+    internal WidthDoubt? WidthDoubt { get; set; }
+
+    internal Dictionary<string, WidthDoubt?> WidthDoubtCache { get; } =
+        new Dictionary<string, WidthDoubt?>(StringComparer.Ordinal);
+
+    // How far left and right of TextX (text space) the text position may really
+    // be, after text on this line whose widths the file does not state.
+    internal double StartLess { get; set; }
+
+    internal double StartMore { get; set; }
+
     // Per-name cache of decoded fonts for this content stream, so the ToUnicode
     // CMap of each font is parsed at most once per page.
     internal Dictionary<string, PdfFont?> FontCache { get; } =
@@ -8739,12 +8919,12 @@ internal sealed class RedactState
 
     // The rest of the text state (PDF 9.3): leading, font and size are part
     // of the graphics state too, saved by q and restored by Q.
-    private readonly Stack<(double Leading, double FontSize, int[]? Widths, PdfFont? Font, bool ExtentUnknown)> _textStateStack =
-        new Stack<(double Leading, double FontSize, int[]? Widths, PdfFont? Font, bool ExtentUnknown)>();
+    private readonly Stack<(double Leading, double FontSize, int[]? Widths, PdfFont? Font, bool ExtentUnknown, string FontName, WidthDoubt? Doubt)> _textStateStack =
+        new Stack<(double Leading, double FontSize, int[]? Widths, PdfFont? Font, bool ExtentUnknown, string FontName, WidthDoubt? Doubt)>();
 
     internal void PushGraphicsState()
     {
-        _textStateStack.Push((Leading, FontSize, GlyphWidths, Font, FontExtentUnknown));
+        _textStateStack.Push((Leading, FontSize, GlyphWidths, Font, FontExtentUnknown, FontName, WidthDoubt));
         _ctmStack.Push(Ctm);
         _charSpacingStack.Push(CharSpacing);
         _wordSpacingStack.Push(WordSpacing);
@@ -8759,7 +8939,7 @@ internal sealed class RedactState
     {
         if (_textStateStack.Count > 0)
         {
-            (Leading, FontSize, GlyphWidths, Font, FontExtentUnknown) = _textStateStack.Pop();
+            (Leading, FontSize, GlyphWidths, Font, FontExtentUnknown, FontName, WidthDoubt) = _textStateStack.Pop();
         }
 
         if (_ctmStack.Count > 0)
@@ -8803,11 +8983,19 @@ internal sealed class RedactState
         }
     }
 
+    // The text position is at the line origin, which the file states.
+    internal void StartLine()
+    {
+        TextX = 0;
+        TextY = 0;
+        StartLess = 0;
+        StartMore = 0;
+    }
+
     internal void BeginText()
     {
         TextMatrix = Transform.Identity;
-        TextX = 0;
-        TextY = 0;
+        StartLine();
     }
 
     internal void EndText()
@@ -8820,8 +9008,7 @@ internal sealed class RedactState
         // T* / ' / " : move the text line matrix down by the leading and reset
         // the in-line advance to the new line origin.
         TextMatrix = TextMatrix.Translate(0, -Leading);
-        TextX = 0;
-        TextY = 0;
+        StartLine();
     }
 }
 
@@ -8880,11 +9067,16 @@ internal readonly struct RedactContext
     /// <param name="replacements">
     /// Optional in-place replacement strings, parallel to <paramref name="rects"/>.
     /// </param>
-    public RedactContext(Transform baseCtm, List<RectangleF> rects, List<string?> replacements)
+    /// <param name="drawnCount">
+    /// How many of <paramref name="rects"/>, from the first, are the caller's own; the
+    /// rest were worked out from a pattern match, on the redactor's own glyph positions.
+    /// </param>
+    public RedactContext(Transform baseCtm, List<RectangleF> rects, List<string?> replacements, int drawnCount)
     {
         BaseCtm = baseCtm;
         Rects = rects;
         Replacements = replacements;
+        DrawnCount = drawnCount;
     }
 
     /// <summary>Transform from local content space into page device space.</summary>
@@ -8895,6 +9087,9 @@ internal readonly struct RedactContext
 
     /// <summary>Optional in-place replacement strings, parallel to <see cref="Rects"/>.</summary>
     public List<string?> Replacements { get; }
+
+    /// <summary>How many of <see cref="Rects"/>, from the first, are the caller's own (3.38.0).</summary>
+    public int DrawnCount { get; }
 }
 
 /// <summary>
@@ -8927,6 +9122,12 @@ internal sealed class RedactRun
     /// marked content in forms and pattern cells (3.35.0).
     /// </summary>
     public IReadOnlyList<PatternRule> DocumentPatterns { get; set; } = Array.Empty<PatternRule>();
+
+    /// <summary>
+    /// The page counters that take the text runs removed whole from the tiling
+    /// pattern cells being rewritten (3.38.0); null when there are none.
+    /// </summary>
+    public RedactCounts? CellCounts { get; set; }
 
     /// <summary>Form object number to the placements at which it is invoked.</summary>
     public Dictionary<int, List<RedactContext>> FormInvocations { get; } = new();

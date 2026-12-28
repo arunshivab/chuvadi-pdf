@@ -10,7 +10,9 @@ public static class DocumentSearch
 
 ## Remarks
 
-Builds on `PdfPageExtensions.GetTextRuns`. Concatenates the page's text runs in reading order, performs a sliding-window string search, and emits matches as they're found. Cancellation is checked between pages and between matches.
+Reads the page's text in reading order, performs a sliding-window string search, and emits matches as they're found. Cancellation is checked between pages and between matches. 
+
+ Since 3.38.0, text that the PDF gives a replacement for (/ActualText) is searched as that replacement, and a space is read between two pieces of text only where there is a gap or a new line between them. A query is also found with a space where two pieces touch, without one across a gap too narrow to be sure of, and where its words follow each other in the order the page is drawn in or in the order of its lines.
 
 ## Methods
 

@@ -94,4 +94,17 @@ public sealed class TextRun
     /// any optional-content group.
     /// </summary>
     public IReadOnlyList<string> Layers { get; }
+
+    // For search: the replacement text the run is inside, its place in the
+    // order of drawing, and its baseline from start to end in page space.
+    internal ActualTextSpan? ActualText { get; init; }
+
+    internal int DrawOrder { get; init; }
+
+    internal (double X, double Y) Start { get; init; }
+
+    internal (double X, double Y) End { get; init; }
+
+    // The page-space length of one em along the baseline.
+    internal double Em { get; init; }
 }

@@ -82,6 +82,14 @@ int AlternateTextsRemoved
 
 Gets the number of alternate texts (`/ActualText`, `/Alt`, `/E`) removed because their content was redacted, in marked content and in the structure tree.
 
+### `UncertainTextRunsRemoved`
+
+```csharp
+int UncertainTextRunsRemoved
+```
+
+Gets the number of text runs (one text-showing operator each) removed whole because the file does not state the widths of the characters (3.38.0): a font that is not embedded, is not one of the standard 14 and has no `/Widths`, or a code outside them. Where a viewer draws such text, and what follows it on the same line, depends on the font it stands in with, so a run that a rectangle may touch is removed whole: this may be more than the rectangle covers, and `GlyphsRemoved` counts all of it. A `Chuvadi.Pdf.Primitives.PdfWarningKind.TextPositionUncertain` warning is given too. Pattern matches are found by their text and are removed exactly.
+
 ---
 
 _Source: [`src/Chuvadi.Pdf.Redaction/RedactionReport.cs`](../../../src/Chuvadi.Pdf.Redaction/RedactionReport.cs)_

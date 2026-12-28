@@ -12,7 +12,11 @@ public sealed class SearchOptions
     /// <summary>Match case-sensitively. Default false.</summary>
     public bool CaseSensitive { get; init; }
 
-    /// <summary>Require whole-word matches. Default false.</summary>
+    /// <summary>
+    /// Require whole-word matches. Default false. A word is a run of letters and
+    /// digits with their combining marks, such as Tamil and Hindi vowel signs
+    /// (since 3.38.0).
+    /// </summary>
     public bool WholeWord { get; init; }
 
     /// <summary>Optional inclusive start page (0-based). Default 0.</summary>
@@ -51,7 +55,11 @@ public sealed class SearchMatch
     /// <summary>Character offset within the page's logical concatenated text.</summary>
     public int CharacterOffset { get; }
 
-    /// <summary>Match length in characters.</summary>
+    /// <summary>
+    /// Match length in characters. Since 3.38.0, when a phrase's characters do not
+    /// stand together in the page's text (down a column, say), this is how many there
+    /// are, and only <see cref="BoundingBoxes"/> tells where they all stand.
+    /// </summary>
     public int Length { get; }
 
     /// <summary>Bounding boxes (multiple if the match spans more than one text run).</summary>

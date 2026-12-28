@@ -460,6 +460,10 @@ internal sealed class SvgWriter
         return hash;
     }
 
+    // U+FFFE and U+FFFF: never characters, and not allowed in XML in any form. A
+    // browser refuses a file that has one.
+    internal static bool IsForbidden(int character) => character is 0xFFFE or 0xFFFF;
+
     private static string EscapeXml(string text)
     {
         StringBuilder sb = new(text.Length + 8);
@@ -473,6 +477,11 @@ internal sealed class SvgWriter
                 case '"': sb.Append("&quot;"); break;
                 case '\'': sb.Append("&apos;"); break;
                 default:
+                    if (IsForbidden(ch))
+                    {
+                        break;
+                    }
+
                     if (ch < 0x20 && ch != '\t' && ch != '\n' && ch != '\r')
                     {
                         sb.Append(' ');   // Control char → space.

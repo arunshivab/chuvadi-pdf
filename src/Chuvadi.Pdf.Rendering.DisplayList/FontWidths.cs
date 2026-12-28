@@ -58,43 +58,48 @@ internal sealed class FontWidths
     internal static FontWidths FromDictionary(PdfDictionary fontDict, IPdfObjectResolver resolver)
     {
         if (fontDict.TryGetValue(PdfName.Intern("Subtype"), out PdfPrimitive? sub)
-            && sub is PdfName sn && sn.Value == "Type0")
+            && resolver.Resolve(sub) is PdfName { Value: "Type0" })
         {
             return BuildCidWidths(fontDict, resolver);
         }
-        return BuildSimpleWidths(fontDict);
+        return BuildSimpleWidths(fontDict, resolver);
     }
 
-    private static FontWidths BuildSimpleWidths(PdfDictionary fontDict)
+    private static double? Number(PdfPrimitive? value) => value switch
     {
-        FontWidths fw = new(defaultWidth: 500, isComposite: false);
-        if (!fontDict.TryGetValue(PdfName.Intern("Widths"), out PdfPrimitive? wv)) { return fw; }
-        if (wv is not PdfArray arr) { return fw; }
-        int firstChar = 0;
-        if (fontDict.TryGetValue(PdfName.Intern("FirstChar"), out PdfPrimitive? fc) && fc is PdfInteger fci)
+        PdfInteger integer => integer.Value,
+        PdfReal real => real.Value,
+        _ => null,
+    };
+
+    // A simple font's /FirstChar, /Widths and /MissingWidth (§9.6.2.1). Any of them,
+    // the descriptor and each width may be an indirect object, and /Widths usually
+    // is. Before 3.38.0 (D-1060) an indirect /Widths was read as absent and every
+    // glyph taken as half an em wide.
+    private static FontWidths BuildSimpleWidths(PdfDictionary fontDict, IPdfObjectResolver resolver)
+    {
+        PdfPrimitive? Entry(PdfDictionary dictionary, string key) =>
+            dictionary.TryGetValue(PdfName.Intern(key), out PdfPrimitive? value) ? resolver.Resolve(value) : null;
+
+        if (Entry(fontDict, "Widths") is not PdfArray widths)
         {
-            firstChar = fci.Value;
+            return new FontWidths(defaultWidth: 500, isComposite: false);
         }
-        // Default width override if present
-        if (fontDict.TryGetValue(PdfName.Intern("FontDescriptor"), out PdfPrimitive? fdv)
-            && fdv is PdfDictionary fd
-            && fd.TryGetValue(PdfName.Intern("MissingWidth"), out PdfPrimitive? mwv)
-            && mwv is PdfReal mwr)
+
+        double missing = Entry(fontDict, "FontDescriptor") is PdfDictionary descriptor
+            ? Number(Entry(descriptor, "MissingWidth")) ?? 0
+            : 0;
+        int first = Entry(fontDict, "FirstChar") is PdfInteger code ? code.Value : 0;
+        FontWidths table = new(defaultWidth: missing > 0 ? missing : 500, isComposite: false);
+        for (int i = 0; i < widths.Count; i++)
         {
-            FontWidths fw2 = new(defaultWidth: mwr.Value, isComposite: false);
-            for (int i = 0; i < arr.Count; i++)
+            if (Number(resolver.Resolve(widths[i])) is double width)
             {
-                if (arr[i] is PdfInteger pi) { fw2._widths[firstChar + i] = pi.Value; }
-                else if (arr[i] is PdfReal pr) { fw2._widths[firstChar + i] = pr.Value; }
+                table._widths[first + i] = width;
             }
-            return fw2;
         }
-        for (int i = 0; i < arr.Count; i++)
-        {
-            if (arr[i] is PdfInteger pi) { fw._widths[firstChar + i] = pi.Value; }
-            else if (arr[i] is PdfReal pr) { fw._widths[firstChar + i] = pr.Value; }
-        }
-        return fw;
+
+        return table;
     }
 
     private static FontWidths BuildCidWidths(PdfDictionary type0Dict, IPdfObjectResolver resolver)
